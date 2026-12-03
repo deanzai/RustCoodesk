@@ -1,0 +1,881 @@
+pub mod blowfish_tables;
+pub mod coodesker_import;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::logging;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("Layout not found: {0}")]
+    LayoutNotFound(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Language {
+    #[default]
+    ZhCn,
+    EnUs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BoxPosition {
+    #[default]
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SortKind {
+    #[default]
+    Name,
+    Size,
+    ItemType,
+    ModifiedTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ViewMode {
+    #[default]
+    Icon,
+    List,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum IconSize {
+    Large,
+    #[default]
+    Medium,
+    Small,
+}
+
+impl IconSize {
+    pub fn pixel_size(self) -> i32 {
+        match self {
+            IconSize::Large => 48,
+            IconSize::Medium => 36,
+            IconSize::Small => 24,
+        }
+    }
+
+    pub fn cell_size(self) -> (i32, i32) {
+        match self {
+            IconSize::Large => (92, 96),
+            IconSize::Medium => (78, 82),
+            IconSize::Small => (64, 68),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryRule {
+    pub id: u32,
+    pub title: String,
+    pub keywords: String,
+    pub exts: String,
+    pub tag: String,
+    pub enabled: bool,
+}
+
+impl CategoryRule {
+    pub fn defaults() -> Vec<Self> {
+        vec![
+            Self {
+                id: 1001,
+                title: "快捷方式".to_string(),
+                keywords: "*".to_string(),
+                exts: ".lnk;.url".to_string(),
+                tag: "__catg_shortcut_".to_string(),
+                enabled: true,
+            },
+            Self {
+                id: 1002,
+                title: "目录".to_string(),
+                keywords: "*".to_string(),
+                exts: "\\".to_string(),
+                tag: "__catg_directory_".to_string(),
+                enabled: true,
+            },
+            Self {
+                id: 1003,
+                title: "文档".to_string(),
+                keywords: "*".to_string(),
+                exts: ".doc;.docx;.pdf;.xps;.htm;.html;.mht;.mhtml;.txt;.rtf;.xls;.xlsx;.xml;.xlsm;.xlam;.csv;.ppt;.pptx;.pptm;.md".to_string(),
+                tag: "__catg_document_".to_string(),
+                enabled: true,
+            },
+            Self {
+                id: 1005,
+                title: "图片".to_string(),
+                keywords: "*".to_string(),
+                exts: ".bmp;.jpg;.jpeg;.png;.gif;.tif;.tiff;.psd;.ai;.img;.ico;.cur;.webp;.svg".to_string(),
+                tag: "__catg_pic_".to_string(),
+                enabled: true,
+            },
+            Self {
+                id: 1004,
+                title: "压缩".to_string(),
+                keywords: "*".to_string(),
+                exts: ".7z;.bz2;.bzip2;.gz;.gzip;.lzh;.lzma;.lzma86;.r00;.rar;.tar;.taz;.tbz;.tbz2;.txz;.xar;.xz;.z;.z01;.zip;.zipx".to_string(),
+                tag: "__catg_zip_".to_string(),
+                enabled: true,
+            },
+            Self {
+                id: 1006,
+                title: "其它".to_string(),
+                keywords: "*".to_string(),
+                exts: "*".to_string(),
+                tag: "__catg_other_".to_string(),
+                enabled: true,
+            },
+        ]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoxTheme {
+    /// Background color RGB (0xRRGGBB)
+    pub box_color: u32,
+    /// Background opacity 0..=100
+    pub box_alpha: u8,
+    /// Title bar opacity 0..=100
+    pub title_alpha: u8,
+    /// Become opaque on hover
+    pub hover_full_visible: bool,
+    pub show_border: bool,
+    pub round_corner: bool,
+    pub show_caption: bool,
+    pub title_pos: BoxPosition,
+    pub tab_pos: BoxPosition,
+    pub title_font_name: String,
+    pub title_font_size: u16,
+    pub title_font_color: u32,
+    pub title_font_shadow: bool,
+    pub tab_font_name: String,
+    pub tab_font_size: u16,
+    pub tab_font_color: u32,
+    pub tab_font_shadow: bool,
+    pub icon_font_name: String,
+    pub icon_font_size: u16,
+    pub icon_font_color: u32,
+    pub icon_font_shadow: bool,
+    pub show_lnk_arrow: bool,
+    pub only_icon: bool,
+    pub bk_image: String,
+}
+
+impl Default for BoxTheme {
+    fn default() -> Self {
+        Self {
+            box_color: 0x000000,
+            box_alpha: 26,
+            title_alpha: 46,
+            hover_full_visible: false,
+            show_border: true,
+            round_corner: true,
+            show_caption: true,
+            title_pos: BoxPosition::Top,
+            tab_pos: BoxPosition::Top,
+            title_font_name: "Microsoft YaHei UI".to_string(),
+            title_font_size: 14,
+            title_font_color: 0xFFFFFF,
+            title_font_shadow: true,
+            tab_font_name: "Microsoft YaHei UI".to_string(),
+            tab_font_size: 13,
+            tab_font_color: 0xE6ECF5,
+            tab_font_shadow: true,
+            icon_font_name: "Microsoft YaHei UI".to_string(),
+            icon_font_size: 12,
+            icon_font_color: 0xFFFFFF,
+            icon_font_shadow: true,
+            show_lnk_arrow: true,
+            only_icon: false,
+            bk_image: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BoxSource {
+    /// Virtual organizer box holding desktop items matched by category or manual drag
+    Organizer {
+        rule_tag: Option<String>,
+        /// Explicit file names (relative to Desktop) pinned/assigned to this box
+        items: Vec<String>,
+    },
+    /// Mirrors a real filesystem folder (MapBox)
+    MapFolder {
+        root_path: PathBuf,
+        current_subpath: Option<PathBuf>,
+    },
+    /// Recently modified items across desktop
+    Recent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxTab {
+    pub id: String,
+    pub title: String,
+    pub source: BoxSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeskBox {
+    pub id: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub collapsed: bool,
+    pub pinned_expanded: bool,
+    pub locked: bool,
+    pub view_mode: ViewMode,
+    pub icon_size: IconSize,
+    pub sort_kind: SortKind,
+    pub sort_asc: bool,
+    pub group_by_time: bool,
+    pub active_tab: usize,
+    pub tabs: Vec<BoxTab>,
+    pub theme_override: Option<BoxTheme>,
+}
+
+impl DeskBox {
+    pub fn title(&self) -> &str {
+        self.tabs
+            .get(self.active_tab)
+            .or_else(|| self.tabs.first())
+            .map(|t| t.title.as_str())
+            .unwrap_or("新盒子")
+    }
+
+    pub fn active_tab_ref(&self) -> Option<&BoxTab> {
+        self.tabs.get(self.active_tab).or_else(|| self.tabs.first())
+    }
+
+    pub fn active_tab_mut(&mut self) -> Option<&mut BoxTab> {
+        let idx = if self.active_tab < self.tabs.len() {
+            self.active_tab
+        } else {
+            0
+        };
+        self.tabs.get_mut(idx)
+    }
+
+    pub fn new_organizer(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        rule_tag: Option<String>,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Self {
+        let id = id.into();
+        let title = title.into();
+        Self {
+            id: id.clone(),
+            x,
+            y,
+            width,
+            height,
+            collapsed: false,
+            pinned_expanded: false,
+            locked: false,
+            view_mode: ViewMode::Icon,
+            icon_size: IconSize::Medium,
+            sort_kind: SortKind::Name,
+            sort_asc: true,
+            group_by_time: false,
+            active_tab: 0,
+            tabs: vec![BoxTab {
+                id: format!("{id}-tab0"),
+                title,
+                source: BoxSource::Organizer {
+                    rule_tag,
+                    items: Vec::new(),
+                },
+            }],
+            theme_override: None,
+        }
+    }
+
+    pub fn new_map_folder(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        root_path: PathBuf,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Self {
+        let id = id.into();
+        let title = title.into();
+        Self {
+            id: id.clone(),
+            x,
+            y,
+            width,
+            height,
+            collapsed: false,
+            pinned_expanded: false,
+            locked: false,
+            view_mode: ViewMode::Icon,
+            icon_size: IconSize::Medium,
+            sort_kind: SortKind::Name,
+            sort_asc: true,
+            group_by_time: false,
+            active_tab: 0,
+            tabs: vec![BoxTab {
+                id: format!("{id}-tab0"),
+                title,
+                source: BoxSource::MapFolder {
+                    root_path,
+                    current_subpath: None,
+                },
+            }],
+            theme_override: None,
+        }
+    }
+
+    pub fn new_recent(id: impl Into<String>, x: i32, y: i32, width: i32, height: i32) -> Self {
+        let id = id.into();
+        Self {
+            id: id.clone(),
+            x,
+            y,
+            width,
+            height,
+            collapsed: false,
+            pinned_expanded: false,
+            locked: false,
+            view_mode: ViewMode::List,
+            icon_size: IconSize::Small,
+            sort_kind: SortKind::ModifiedTime,
+            sort_asc: false,
+            group_by_time: true,
+            active_tab: 0,
+            tabs: vec![BoxTab {
+                id: format!("{id}-tab0"),
+                title: "最近文件".to_string(),
+                source: BoxSource::Recent,
+            }],
+            theme_override: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneralConfig {
+    pub language: Language,
+    pub auto_start: bool,
+    pub auto_expand_on_hover: bool,
+    pub auto_switch_tab_on_hover: bool,
+    pub open_internal_folder_in_mapbox: bool,
+    pub double_click_hide_icons: bool,
+    pub hide_desktop_icons: bool,
+    pub show_boxes: bool,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            language: Language::ZhCn,
+            auto_start: false,
+            auto_expand_on_hover: false,
+            auto_switch_tab_on_hover: false,
+            open_internal_folder_in_mapbox: true,
+            double_click_hide_icons: true,
+            hide_desktop_icons: true,
+            show_boxes: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrganizeConfig {
+    pub rearrange_after_organize: bool,
+    pub organize_hidden_files: bool,
+    pub reorganize_on_rename: bool,
+    pub auto_arrange_on_startup: bool,
+    pub realtime_arrange: bool,
+    pub arrange_map_boxes: bool,
+}
+
+impl Default for OrganizeConfig {
+    fn default() -> Self {
+        Self {
+            rearrange_after_organize: true,
+            organize_hidden_files: false,
+            reorganize_on_rename: false,
+            auto_arrange_on_startup: true,
+            realtime_arrange: false,
+            arrange_map_boxes: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickBoxConfig {
+    pub enabled: bool,
+    pub double_alt_toggle: bool,
+    pub hotkey: String,
+    pub topmost: bool,
+    pub auto_hide_at_edge: bool,
+    pub auto_hide_on_focus_loss: bool,
+    pub auto_switch_tab_on_hover: bool,
+    pub open_internal_folder: bool,
+    pub blur: bool,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Default for QuickBoxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            double_alt_toggle: true,
+            hotkey: "Alt+Space".to_string(),
+            topmost: true,
+            auto_hide_at_edge: false,
+            auto_hide_on_focus_loss: true,
+            auto_switch_tab_on_hover: false,
+            open_internal_folder: true,
+            blur: true,
+            x: 320,
+            y: 120,
+            width: 680,
+            height: 440,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdvancedConfig {
+    pub peek_hotkey: String,
+    pub organize_hotkey: String,
+    pub box_blur: bool,
+    pub blur_degree: u8,
+    pub box_animation: bool,
+    pub handle_display_change: bool,
+    pub use_native_menu: bool,
+    #[serde(default = "default_true_flag")]
+    pub offline_activated: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+impl Default for AdvancedConfig {
+    fn default() -> Self {
+        Self {
+            peek_hotkey: "Alt+D".to_string(),
+            organize_hotkey: "Ctrl+Alt+O".to_string(),
+            box_blur: false,
+            blur_degree: 30,
+            box_animation: true,
+            handle_display_change: true,
+            use_native_menu: false,
+            offline_activated: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutBackupConfig {
+    pub backup_dir: PathBuf,
+    pub daily_auto_backup: bool,
+    pub auto_load_on_corruption: bool,
+    pub last_auto_backup_date: String,
+}
+
+impl Default for LayoutBackupConfig {
+    fn default() -> Self {
+        Self {
+            backup_dir: logging::app_data_dir().join("layouts"),
+            daily_auto_backup: true,
+            auto_load_on_corruption: true,
+            last_auto_backup_date: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutEntry {
+    pub id: String,
+    pub title: String,
+    pub manual: bool,
+    pub created_at: String,
+    pub file_path: PathBuf,
+    #[serde(default)]
+    pub is_coodesker: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub version: u32,
+    pub general: GeneralConfig,
+    pub organize: OrganizeConfig,
+    pub theme: BoxTheme,
+    pub quick_box: QuickBoxConfig,
+    pub advanced: AdvancedConfig,
+    pub layout: LayoutBackupConfig,
+    pub categories: Vec<CategoryRule>,
+    pub boxes: Vec<DeskBox>,
+    pub next_box_seq: u32,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let categories = CategoryRule::defaults();
+        Self {
+            version: 4,
+            general: GeneralConfig::default(),
+            organize: OrganizeConfig::default(),
+            theme: BoxTheme::default(),
+            quick_box: QuickBoxConfig::default(),
+            advanced: AdvancedConfig::default(),
+            layout: LayoutBackupConfig::default(),
+            categories,
+            boxes: Vec::new(),
+            next_box_seq: 1,
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn config_path() -> PathBuf {
+        logging::app_data_dir().join("config.json")
+    }
+
+    pub fn load_or_default() -> Self {
+        Self::load_from_path(&Self::config_path())
+    }
+
+    pub fn load_from_path(path: &Path) -> Self {
+        match fs::read_to_string(path) {
+            Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
+                Ok(mut cfg) => {
+                    if cfg.categories.is_empty() {
+                        cfg.categories = CategoryRule::defaults();
+                    }
+                    if cfg.version < 2 {
+                        if cfg.theme.box_color == 0x1E222A && cfg.theme.box_alpha == 72 {
+                            cfg.theme.box_color = 0x000000;
+                            cfg.theme.box_alpha = 26;
+                            cfg.theme.title_alpha = 46;
+                        }
+                        cfg.version = 2;
+                    }
+                    if cfg.version < 3 {
+                        cfg.general.hide_desktop_icons = true;
+                        cfg.version = 3;
+                    }
+                    if cfg.version < 4 {
+                        // Recover from earlier double-click bug that flipped hide_desktop_icons to false
+                        cfg.general.hide_desktop_icons = true;
+                        cfg.general.show_boxes = true;
+                        cfg.version = 4;
+                    }
+                    cfg
+                }
+                Err(e) => {
+                    crate::log_warn!("Config JSON parse failed ({e}), checking layout backups");
+                    let fallback = AppConfig::default();
+                    if let Ok(backups) = fallback.list_layouts() {
+                        if let Some(latest) = backups.first() {
+                            if let Ok(b_raw) = fs::read_to_string(&latest.file_path) {
+                                if let Ok(restored) = serde_json::from_str::<AppConfig>(&b_raw) {
+                                    crate::log_info!("Restored config from backup {}", latest.id);
+                                    return restored;
+                                }
+                            }
+                        }
+                    }
+                    fallback
+                }
+            },
+            Err(_) => {
+                let mut cfg = Self::default();
+                cfg.seed_default_boxes(1920, 1080);
+                cfg
+            }
+        }
+    }
+
+    pub fn save(&self) -> Result<(), ConfigError> {
+        self.save_to_path(&Self::config_path())
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<(), ConfigError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, json)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Creates sensible default category boxes laid out cleanly on the primary monitor.
+    pub fn seed_default_boxes(&mut self, screen_w: i32, screen_h: i32) {
+        if !self.boxes.is_empty() {
+            return;
+        }
+        let margin = 24;
+        let gap = 16;
+        let box_w = ((screen_w - margin * 2 - gap * 2) / 3).clamp(260, 380);
+        let box_h = ((screen_h - 100 - margin * 2 - gap) / 2).clamp(220, 320);
+
+        let enabled_cats: Vec<CategoryRule> = self
+            .categories
+            .iter()
+            .filter(|c| c.enabled)
+            .cloned()
+            .collect();
+        for (idx, cat) in enabled_cats.into_iter().take(6).enumerate() {
+            let col = (idx % 3) as i32;
+            let row = (idx / 3) as i32;
+            let x = margin + col * (box_w + gap);
+            let y = margin + row * (box_h + gap);
+            let id = self.alloc_box_id();
+            self.boxes.push(DeskBox::new_organizer(
+                id,
+                cat.title,
+                Some(cat.tag),
+                x,
+                y,
+                box_w,
+                box_h,
+            ));
+        }
+    }
+
+    pub fn alloc_box_id(&mut self) -> String {
+        let id = format!("box-{}", self.next_box_seq);
+        self.next_box_seq += 1;
+        id
+    }
+
+    pub fn create_layout_backup(&mut self, manual: bool) -> Result<LayoutEntry, ConfigError> {
+        fs::create_dir_all(&self.layout.backup_dir)?;
+        let now = Local::now();
+        let id = now.format("%Y%m%d%H%M%S").to_string();
+        let prefix = if manual { "manual" } else { "auto" };
+        let file_path = self
+            .layout
+            .backup_dir
+            .join(format!("{prefix}-{id}.rcbackup"));
+        self.save_to_path(&file_path)?;
+
+        if !manual {
+            self.layout.last_auto_backup_date = now.format("%Y-%m-%d").to_string();
+            self.prune_auto_backups(7)?;
+        }
+
+        Ok(LayoutEntry {
+            id: id.clone(),
+            title: now.format("%Y-%m-%d %H:%M:%S").to_string(),
+            manual,
+            created_at: now.to_rfc3339(),
+            file_path,
+            is_coodesker: false,
+        })
+    }
+
+    pub fn maybe_daily_auto_backup(&mut self) {
+        if !self.layout.daily_auto_backup {
+            return;
+        }
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        if self.layout.last_auto_backup_date != today {
+            if let Err(e) = self.create_layout_backup(false) {
+                crate::log_warn!("Daily auto backup failed: {e}");
+            }
+        }
+    }
+
+    pub fn list_layouts(&self) -> Result<Vec<LayoutEntry>, ConfigError> {
+        let mut entries = Vec::new();
+        if self.layout.backup_dir.exists() {
+            for entry in fs::read_dir(&self.layout.backup_dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("rcbackup") {
+                    continue;
+                }
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                let (manual, id) = if let Some(rest) = stem.strip_prefix("manual-") {
+                    (true, rest.to_string())
+                } else if let Some(rest) = stem.strip_prefix("auto-") {
+                    (false, rest.to_string())
+                } else {
+                    (true, stem.to_string())
+                };
+                entries.push(LayoutEntry {
+                    id: id.clone(),
+                    title: id,
+                    manual,
+                    created_at: String::new(),
+                    file_path: path,
+                    is_coodesker: false,
+                });
+            }
+            entries.sort_by(|a, b| b.id.cmp(&a.id));
+        }
+
+        // Also include discovered Coodesker native backups and desk.cache
+        for (title, path) in coodesker_import::discover_coodesker_backups() {
+            let id = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("coodesker")
+                .to_string();
+            entries.push(LayoutEntry {
+                id,
+                title,
+                manual: true,
+                created_at: String::new(),
+                file_path: path,
+                is_coodesker: true,
+            });
+        }
+        Ok(entries)
+    }
+
+    pub fn apply_layout(&mut self, file_path: &Path) -> Result<(), ConfigError> {
+        if !file_path.exists() {
+            return Err(ConfigError::LayoutNotFound(file_path.display().to_string()));
+        }
+        let ext = file_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if ext == "backup" || ext == "cache" {
+            coodesker_import::import_coodesker_backup_file(file_path, self).map_err(|msg| {
+                ConfigError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
+            })?;
+            self.save()?;
+            return Ok(());
+        }
+
+        let raw = fs::read_to_string(file_path)?;
+        if let Ok(restored) = serde_json::from_str::<AppConfig>(&raw) {
+            self.boxes = restored.boxes;
+            self.categories = restored.categories;
+            self.theme = restored.theme;
+            self.next_box_seq = self.next_box_seq.max(restored.next_box_seq);
+            self.save()?;
+            return Ok(());
+        }
+
+        coodesker_import::import_coodesker_backup_file(file_path, self).map_err(|msg| {
+            ConfigError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
+        })?;
+        self.save()?;
+        Ok(())
+    }
+
+    pub fn delete_layout(&self, file_path: &Path) -> Result<(), ConfigError> {
+        if file_path.exists() {
+            fs::remove_file(file_path)?;
+        }
+        Ok(())
+    }
+
+    fn prune_auto_backups(&self, keep_max: usize) -> Result<(), ConfigError> {
+        let mut autos: Vec<LayoutEntry> = self
+            .list_layouts()?
+            .into_iter()
+            .filter(|e| !e.manual)
+            .collect();
+        if autos.len() > keep_max {
+            for old in autos.drain(keep_max..) {
+                let _ = fs::remove_file(old.file_path);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn export_to_file(&self, dest: &Path) -> Result<(), ConfigError> {
+        let ext = dest
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if ext == "backup" || ext == "cache" {
+            let use_backup_key = ext == "backup";
+            coodesker_import::export_coodesker_backup_file(self, dest, use_backup_key, 1920, 1080)
+                .map_err(|msg| {
+                    ConfigError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
+                })?;
+            return Ok(());
+        }
+        self.save_to_path(dest)
+    }
+
+    pub fn import_from_file(&mut self, src: &Path) -> Result<(), ConfigError> {
+        let raw = fs::read_to_string(src)?;
+        let imported: AppConfig = serde_json::from_str(&raw)?;
+        *self = imported;
+        self.save()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_categories_cover_six_coodesker_groups() {
+        let cats = CategoryRule::defaults();
+        assert_eq!(cats.len(), 6);
+        assert_eq!(cats[0].exts, ".lnk;.url");
+        assert_eq!(cats[1].exts, "\\");
+        assert_eq!(cats[5].exts, "*");
+    }
+
+    #[test]
+    fn config_roundtrip_and_backup_pruning() {
+        let temp = std::env::temp_dir().join(format!("rc_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+
+        let cfg_path = temp.join("config.json");
+        let mut cfg = AppConfig::default();
+        cfg.layout.backup_dir = temp.join("layouts");
+        cfg.seed_default_boxes(1920, 1080);
+        assert_eq!(cfg.boxes.len(), 6);
+        cfg.save_to_path(&cfg_path).unwrap();
+
+        let loaded = AppConfig::load_from_path(&cfg_path);
+        assert_eq!(loaded.boxes.len(), 6);
+        assert_eq!(loaded.categories.len(), 6);
+
+        let entry = cfg.create_layout_backup(true).unwrap();
+        assert!(entry.file_path.exists());
+        let list = cfg.list_layouts().unwrap();
+        assert_eq!(list.iter().filter(|e| !e.is_coodesker).count(), 1);
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+}

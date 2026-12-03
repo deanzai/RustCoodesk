@@ -1,0 +1,2222 @@
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use chrono::Local;
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CheckMenuItem, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, GetCursorPos, GetWindowLongPtrW, InsertMenuW, IsWindow, LoadCursorW,
+    RegisterClassExW, SetCursor, SetWindowLongPtrW, ShowWindow, TrackPopupMenu, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_BOTTOM, IDC_ARROW, IDC_SIZENESW,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOWNA, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WINDOWPOS, WM_CAPTURECHANGED,
+    WM_CREATE, WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP,
+};
+
+const WM_MOUSEHOVER: u32 = 0x02A1;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+use crate::config::{AppConfig, BoxSource, BoxTheme, DeskBox, IconSize, SortKind, ViewMode};
+use crate::desktop::host::apply_desktop_z_order;
+use crate::desktop::shell::IconBitmap;
+use crate::rules::{DesktopItem, TimeGroup};
+use crate::ui::actions::{ActionDispatcher, AppAction, ItemMenuCmd};
+use crate::ui::gdi::{fit_expanded_item_rect, make_argb, AlignH, AlignV, LayeredCanvas};
+
+const TITLE_HEIGHT: i32 = 34;
+const TAB_BAR_HEIGHT: i32 = 28;
+const RESIZE_BORDER: i32 = 6;
+const BTN_SIZE: i32 = 22;
+
+#[derive(Debug, Clone)]
+pub struct DisplayRowItem {
+    pub item: DesktopItem,
+    pub icon: Option<Arc<IconBitmap>>,
+    pub rect: RECT,
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupBanner {
+    pub label: String,
+    pub y: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderBtn {
+    Lock,
+    Collapse,
+    ViewMode,
+    Menu,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResizeEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+#[derive(Debug, Clone)]
+enum DragOp {
+    Move {
+        start_cursor: POINT,
+        orig_x: i32,
+        orig_y: i32,
+        moved: bool,
+    },
+    Resize {
+        edge: ResizeEdge,
+        start_cursor: POINT,
+        orig_rect: RECT,
+    },
+    SelectBox {
+        start_client: POINT,
+        cur_client: POINT,
+        ctrl: bool,
+        shift: bool,
+        base_selected: HashSet<PathBuf>,
+        moved: bool,
+    },
+}
+
+pub struct BoxWindow {
+    hwnd: HWND,
+    state: Rc<RefCell<BoxViewState>>,
+}
+
+struct BoxViewState {
+    box_id: String,
+    data: DeskBox,
+    theme: BoxTheme,
+    auto_expand_on_hover: bool,
+    auto_switch_tab_on_hover: bool,
+    peek_topmost: bool,
+    other_boxes: Vec<(String, String, RECT)>, // (id, title, rect) for merge menu / drag-merge
+    items: Vec<DesktopItem>,
+    icons: HashMap<PathBuf, Arc<IconBitmap>>,
+    layout_items: Vec<DisplayRowItem>,
+    group_banners: Vec<GroupBanner>,
+    tab_rects: Vec<RECT>,
+    btn_rects: [(HeaderBtn, RECT); 4],
+    scroll_y: i32,
+    content_height: i32,
+    selected_paths: HashSet<PathBuf>,
+    selection_anchor: Option<usize>,
+    hovered_idx: Option<usize>,
+    hovered_btn: Option<HeaderBtn>,
+    hovered_tab: Option<usize>,
+    mouse_inside: bool,
+    hover_expanded_temp: bool,
+    tracking_leave: bool,
+    canvas: Option<LayeredCanvas>,
+    drag_op: Option<DragOp>,
+    last_drag_render_ms: u64,
+    dispatcher: ActionDispatcher,
+}
+
+impl BoxWindow {
+    pub fn register_class() {
+        // SAFETY: Registers a single window class for all box windows.
+        unsafe {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+                lpfnWndProc: Some(box_wndproc),
+                hInstance: hinst.into(),
+                lpszClassName: w!("RustCoodeskBoxWnd"),
+                hCursor: windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
+                    None,
+                    windows::Win32::UI::WindowsAndMessaging::IDC_ARROW,
+                )
+                .unwrap_or_default(),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+        }
+    }
+
+    pub fn create(
+        data: DeskBox,
+        cfg: &AppConfig,
+        peek_topmost: bool,
+        dispatcher: ActionDispatcher,
+    ) -> Option<Self> {
+        let theme = data
+            .theme_override
+            .clone()
+            .unwrap_or_else(|| cfg.theme.clone());
+        let state = Rc::new(RefCell::new(BoxViewState {
+            box_id: data.id.clone(),
+            data: data.clone(),
+            theme,
+            auto_expand_on_hover: cfg.general.auto_expand_on_hover,
+            auto_switch_tab_on_hover: cfg.general.auto_switch_tab_on_hover,
+            peek_topmost,
+            other_boxes: Vec::new(),
+            items: Vec::new(),
+            icons: HashMap::new(),
+            layout_items: Vec::new(),
+            group_banners: Vec::new(),
+            tab_rects: Vec::new(),
+            btn_rects: [
+                (HeaderBtn::Lock, RECT::default()),
+                (HeaderBtn::Collapse, RECT::default()),
+                (HeaderBtn::ViewMode, RECT::default()),
+                (HeaderBtn::Menu, RECT::default()),
+            ],
+            scroll_y: 0,
+            content_height: 0,
+            selected_paths: HashSet::new(),
+            selection_anchor: None,
+            hovered_idx: None,
+            hovered_btn: None,
+            hovered_tab: None,
+            mouse_inside: false,
+            hover_expanded_temp: false,
+            tracking_leave: false,
+            canvas: None,
+            drag_op: None,
+            last_drag_render_ms: 0,
+            dispatcher,
+        }));
+
+        let raw_ptr = Rc::into_raw(Rc::clone(&state));
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let wtitle = HSTRING::from(data.title());
+        let h = effective_height(&data, false);
+        // SAFETY: `raw_ptr` is stored in GWLP_USERDATA during WM_CREATE and reclaimed in WM_DESTROY.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_ACCEPTFILES,
+                w!("RustCoodeskBoxWnd"),
+                PCWSTR(wtitle.as_ptr()),
+                WS_POPUP,
+                data.x,
+                data.y,
+                data.width,
+                h,
+                None,
+                None,
+                hinst,
+                Some(raw_ptr.cast()),
+            )
+            .unwrap_or_default()
+        };
+
+        if hwnd.0.is_null() {
+            // Reclaim leaked Rc on failure
+            unsafe {
+                let _ = Rc::from_raw(raw_ptr);
+            }
+            return None;
+        }
+
+        unsafe {
+            DragAcceptFiles(hwnd, true);
+        }
+        let win = Self { hwnd, state };
+        win.render();
+        win.set_visible(cfg.general.show_boxes);
+        apply_desktop_z_order(hwnd, peek_topmost);
+        Some(win)
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn update_data(
+        &self,
+        data: DeskBox,
+        cfg: &AppConfig,
+        peek_topmost: bool,
+        other_boxes: Vec<(String, String, RECT)>,
+        items: Vec<DesktopItem>,
+        icons: HashMap<PathBuf, Arc<IconBitmap>>,
+    ) {
+        {
+            let mut st = self.state.borrow_mut();
+            if st.drag_op.is_none() {
+                st.data = data.clone();
+            }
+            st.theme = data
+                .theme_override
+                .clone()
+                .unwrap_or_else(|| cfg.theme.clone());
+            st.auto_expand_on_hover = cfg.general.auto_expand_on_hover;
+            st.auto_switch_tab_on_hover = cfg.general.auto_switch_tab_on_hover;
+            st.peek_topmost = peek_topmost;
+            st.other_boxes = other_boxes;
+            st.items = items;
+            st.icons = icons;
+            let valid: HashSet<PathBuf> = st.items.iter().map(|it| it.path.clone()).collect();
+            st.selected_paths.retain(|p| valid.contains(p));
+            if st.selection_anchor.is_some_and(|i| i >= st.items.len()) {
+                st.selection_anchor = None;
+            }
+        }
+        if unsafe { IsWindow(self.hwnd).as_bool() } {
+            self.render();
+            self.set_visible(cfg.general.show_boxes);
+            apply_desktop_z_order(self.hwnd, peek_topmost);
+        }
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        if unsafe { !IsWindow(self.hwnd).as_bool() } {
+            return;
+        }
+        unsafe {
+            let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
+        }
+    }
+
+    pub fn set_peek_topmost(&self, peek: bool) {
+        self.state.borrow_mut().peek_topmost = peek;
+        apply_desktop_z_order(self.hwnd, peek);
+    }
+
+    pub fn render(&self) {
+        render_state(self.hwnd, &self.state);
+    }
+}
+
+impl Drop for BoxWindow {
+    fn drop(&mut self) {
+        if !self.hwnd.0.is_null() && unsafe { IsWindow(self.hwnd).as_bool() } {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+fn effective_height(data: &DeskBox, hover_expanded_temp: bool) -> i32 {
+    if data.collapsed && !data.pinned_expanded && !hover_expanded_temp {
+        TITLE_HEIGHT
+    } else {
+        data.height.max(TITLE_HEIGHT + 40)
+    }
+}
+
+fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
+    if unsafe { !IsWindow(hwnd).as_bool() } {
+        return;
+    }
+
+    let (x, y, w, h, collapsed) = {
+        let mut st = state_rc.borrow_mut();
+        recompute_layout(&mut st);
+        let h = effective_height(&st.data, st.hover_expanded_temp);
+        let collapsed = st.data.collapsed && !st.data.pinned_expanded && !st.hover_expanded_temp;
+        let need_new = st
+            .canvas
+            .as_ref()
+            .map(|c| c.width != w_or_min(st.data.width) || c.height != h)
+            .unwrap_or(true);
+        if need_new {
+            st.canvas = LayeredCanvas::new(w_or_min(st.data.width), h);
+        } else if let Some(ref mut c) = st.canvas {
+            c.clear();
+        }
+        (st.data.x, st.data.y, w_or_min(st.data.width), h, collapsed)
+    };
+
+    let mut st = state_rc.borrow_mut();
+    let Some(mut canvas) = st.canvas.take() else {
+        return;
+    };
+
+    {
+        let theme = &st.theme;
+        let radius = if theme.round_corner { 10.0 } else { 0.0 };
+
+        let body_alpha = if st.mouse_inside && theme.hover_full_visible {
+            96
+        } else {
+            theme.box_alpha
+        };
+        let title_alpha = if st.mouse_inside && theme.hover_full_visible {
+            98
+        } else {
+            (theme.box_alpha.saturating_add(16)).min(theme.title_alpha.max(theme.box_alpha))
+        };
+
+        // Partitioned non-overlapping fill: eliminates dark overlap bands under title/tab bars.
+        if collapsed {
+            canvas.fill_round_rect(
+                0.0,
+                0.0,
+                w as f32,
+                h as f32,
+                radius,
+                make_argb(title_alpha, darken_rgb(theme.box_color, 18)),
+            );
+        } else {
+            canvas.set_clip_rect(0.0, 0.0, w as f32, TITLE_HEIGHT as f32);
+            canvas.fill_round_rect(
+                0.0,
+                0.0,
+                w as f32,
+                h as f32,
+                radius,
+                make_argb(title_alpha, darken_rgb(theme.box_color, 18)),
+            );
+            canvas.set_clip_rect(
+                0.0,
+                TITLE_HEIGHT as f32,
+                w as f32,
+                (h - TITLE_HEIGHT).max(1) as f32,
+            );
+            canvas.fill_round_rect(
+                0.0,
+                0.0,
+                w as f32,
+                h as f32,
+                radius,
+                make_argb(body_alpha, theme.box_color),
+            );
+            canvas.reset_clip();
+            canvas.fill_rect(
+                1.0,
+                (TITLE_HEIGHT - 1) as f32,
+                (w - 2) as f32,
+                1.0,
+                0x1EFF_FFFF,
+            );
+        }
+
+        if !theme.bk_image.is_empty() && !collapsed {
+            canvas.draw_background_image(
+                std::path::Path::new(&theme.bk_image),
+                2,
+                TITLE_HEIGHT,
+                (w - 4).max(1),
+                (h - TITLE_HEIGHT - 2).max(1),
+                200,
+            );
+            canvas.fill_rect(
+                2.0,
+                TITLE_HEIGHT as f32,
+                (w - 4) as f32,
+                (h - TITLE_HEIGHT - 2) as f32,
+                0x3800_0000,
+            );
+        }
+
+        if theme.show_caption {
+            let title_x = 12.0;
+            let title_w = (w - 116).max(40) as f32;
+            let tag_prefix = match st.data.active_tab_ref().map(|t| &t.source) {
+                Some(BoxSource::MapFolder { .. }) => "📁 ",
+                Some(BoxSource::Recent) => "🕒 ",
+                _ => "",
+            };
+            let title_text = format!("{tag_prefix}{}", st.data.title());
+            canvas.draw_text(
+                &title_text,
+                title_x,
+                0.0,
+                title_w,
+                TITLE_HEIGHT as f32,
+                &theme.title_font_name,
+                theme.title_font_size as f32,
+                make_argb(100, theme.title_font_color),
+                AlignH::Near,
+                AlignV::Center,
+                theme.title_font_shadow,
+                true,
+            );
+        }
+
+        // Header buttons
+        for (btn, rc) in &st.btn_rects {
+            let is_hov = st.hovered_btn == Some(*btn);
+            if is_hov {
+                canvas.fill_round_rect(
+                    rc.left as f32,
+                    rc.top as f32,
+                    (rc.right - rc.left) as f32,
+                    (rc.bottom - rc.top) as f32,
+                    4.0,
+                    0x44FF_FFFF,
+                );
+            }
+            let glyph = match btn {
+                HeaderBtn::Lock => {
+                    if st.data.locked {
+                        "🔒"
+                    } else {
+                        "🔓"
+                    }
+                }
+                HeaderBtn::Collapse => {
+                    if collapsed {
+                        "▼"
+                    } else {
+                        "▲"
+                    }
+                }
+                HeaderBtn::ViewMode => match st.data.view_mode {
+                    ViewMode::Icon => "☰",
+                    ViewMode::List => "⊞",
+                },
+                HeaderBtn::Menu => "⋯",
+            };
+            let fg = if *btn == HeaderBtn::Lock && st.data.locked {
+                0xFFFF_D166
+            } else {
+                0xEEFF_FFFF
+            };
+            canvas.draw_text(
+                glyph,
+                rc.left as f32,
+                rc.top as f32,
+                (rc.right - rc.left) as f32,
+                (rc.bottom - rc.top) as f32,
+                "Segoe UI Symbol",
+                12.0,
+                fg,
+                AlignH::Center,
+                AlignV::Center,
+                false,
+                true,
+            );
+        }
+
+        if !collapsed {
+            // Multi-tab bar (clean separator only, no dark overlay band)
+            if st.data.tabs.len() > 1 {
+                canvas.fill_rect(
+                    8.0,
+                    (TITLE_HEIGHT + TAB_BAR_HEIGHT - 1) as f32,
+                    (w - 16).max(4) as f32,
+                    1.0,
+                    0x18FF_FFFF,
+                );
+                for (ti, tab) in st.data.tabs.iter().enumerate() {
+                    if let Some(rc) = st.tab_rects.get(ti) {
+                        let active = ti == st.data.active_tab;
+                        let hov = st.hovered_tab == Some(ti);
+                        if active {
+                            canvas.fill_round_rect(
+                                rc.left as f32,
+                                (rc.top + 2) as f32,
+                                (rc.right - rc.left) as f32,
+                                (rc.bottom - rc.top - 4) as f32,
+                                5.0,
+                                0x55FF_FFFF,
+                            );
+                        } else if hov {
+                            canvas.fill_round_rect(
+                                rc.left as f32,
+                                (rc.top + 2) as f32,
+                                (rc.right - rc.left) as f32,
+                                (rc.bottom - rc.top - 4) as f32,
+                                5.0,
+                                0x28FF_FFFF,
+                            );
+                        }
+                        canvas.draw_text(
+                            &tab.title,
+                            rc.left as f32 + 4.0,
+                            rc.top as f32,
+                            (rc.right - rc.left - 8).max(10) as f32,
+                            (rc.bottom - rc.top) as f32,
+                            &theme.tab_font_name,
+                            theme.tab_font_size as f32,
+                            make_argb(100, theme.tab_font_color),
+                            AlignH::Center,
+                            AlignV::Center,
+                            theme.tab_font_shadow,
+                            true,
+                        );
+                    }
+                }
+            }
+
+            let content_top = if st.data.tabs.len() > 1 {
+                TITLE_HEIGHT + TAB_BAR_HEIGHT
+            } else {
+                TITLE_HEIGHT
+            };
+            let content_bottom = h - 4;
+            canvas.set_clip_rect(
+                0.0,
+                content_top as f32,
+                w as f32,
+                (content_bottom - content_top).max(1) as f32,
+            );
+
+            if st.layout_items.is_empty() {
+                canvas.draw_text(
+                    "拖拽文件到盒子中分类整理桌面吧~",
+                    16.0,
+                    content_top as f32,
+                    (w - 32).max(20) as f32,
+                    (content_bottom - content_top).max(20) as f32,
+                    &theme.icon_font_name,
+                    12.5,
+                    0xB8DC_E4F0,
+                    AlignH::Center,
+                    AlignV::Center,
+                    true,
+                    false,
+                );
+            } else {
+                // Draw group headers
+                for banner in &st.group_banners {
+                    let by = banner.y - st.scroll_y;
+                    if by + 22 < content_top || by > content_bottom {
+                        continue;
+                    }
+                    canvas.draw_text(
+                        &banner.label,
+                        12.0,
+                        by as f32,
+                        (w - 24).max(20) as f32,
+                        20.0,
+                        &theme.icon_font_name,
+                        12.0,
+                        0xCC93_C5FD,
+                        AlignH::Near,
+                        AlignV::Center,
+                        true,
+                        true,
+                    );
+                    canvas.fill_rect(
+                        12.0,
+                        (by + 20) as f32,
+                        (w - 28).max(10) as f32,
+                        1.0,
+                        0x33FF_FFFF,
+                    );
+                }
+
+                // Draw items (defer single-selected item whose full name expands beyond normal cell)
+                let icon_px = match st.data.view_mode {
+                    ViewMode::Icon => st.data.icon_size.pixel_size(),
+                    ViewMode::List => 22,
+                };
+                let single_selected = st.selected_paths.len() == 1;
+                let mut deferred_expanded: Option<(usize, RECT)> = None;
+
+                for (idx, row) in st.layout_items.iter().enumerate() {
+                    let mut rc = row.rect;
+                    rc.top -= st.scroll_y;
+                    rc.bottom -= st.scroll_y;
+                    if rc.bottom <= content_top || rc.top >= content_bottom {
+                        continue;
+                    }
+                    let is_sel = st.selected_paths.contains(&row.item.path);
+                    let is_hov = st.hovered_idx == Some(idx);
+
+                    if single_selected
+                        && is_sel
+                        && !theme.only_icon
+                        && st.data.view_mode == ViewMode::Icon
+                        && row.item.name != ".."
+                    {
+                        let rw = (rc.right - rc.left) as f32;
+                        let label_top_off = 6 + icon_px + 3;
+                        let normal_label_h = ((rc.bottom - rc.top) - label_top_off - 2).max(14);
+                        let full_h = canvas
+                            .measure_text_height(
+                                &row.item.display_name,
+                                (rw - 4.0).max(12.0),
+                                &theme.icon_font_name,
+                                theme.icon_font_size as f32,
+                            )
+                            .ceil() as i32;
+                        if full_h > normal_label_h {
+                            let needed_total_h = label_top_off + full_h + 6;
+                            let exp_rc = fit_expanded_item_rect(
+                                rc,
+                                needed_total_h,
+                                content_top,
+                                content_bottom,
+                            );
+                            deferred_expanded = Some((idx, exp_rc));
+                            continue;
+                        }
+                    }
+
+                    draw_box_row_item(
+                        &mut canvas,
+                        row,
+                        rc,
+                        icon_px,
+                        st.data.view_mode,
+                        theme,
+                        is_sel,
+                        is_hov,
+                        false,
+                    );
+                }
+
+                if let Some((idx, exp_rc)) = deferred_expanded {
+                    let row = &st.layout_items[idx];
+                    draw_box_row_item(
+                        &mut canvas,
+                        row,
+                        exp_rc,
+                        icon_px,
+                        st.data.view_mode,
+                        theme,
+                        true,
+                        st.hovered_idx == Some(idx),
+                        true,
+                    );
+                }
+
+                // Marquee selection overlay
+                if let Some(DragOp::SelectBox {
+                    start_client,
+                    cur_client,
+                    moved: true,
+                    ..
+                }) = &st.drag_op
+                {
+                    let rx = start_client.x.min(cur_client.x) as f32;
+                    let ry = start_client.y.min(cur_client.y) as f32;
+                    let r_w = (start_client.x - cur_client.x).abs().max(1) as f32;
+                    let r_h = (start_client.y - cur_client.y).abs().max(1) as f32;
+                    canvas.fill_round_rect(rx, ry, r_w, r_h, 2.0, 0x2E3B_82F6);
+                    canvas.stroke_round_rect(rx, ry, r_w, r_h, 2.0, 1.0, 0xCC60_A5FA);
+                }
+
+                // Vertical scrollbar indicator
+                let view_h = (content_bottom - content_top).max(1);
+                if st.content_height > view_h {
+                    let track_x = (w - 6) as f32;
+                    let ratio = (view_h as f32) / (st.content_height as f32);
+                    let thumb_h = (view_h as f32 * ratio).max(24.0);
+                    let max_scroll = (st.content_height - view_h).max(1) as f32;
+                    let thumb_y = content_top as f32
+                        + (st.scroll_y as f32 / max_scroll) * (view_h as f32 - thumb_h);
+                    canvas.fill_round_rect(track_x, thumb_y, 4.0, thumb_h, 2.0, 0x55FF_FFFF);
+                }
+            }
+            canvas.reset_clip();
+        }
+
+        if theme.show_border {
+            canvas.stroke_round_rect(
+                0.5,
+                0.5,
+                (w - 1) as f32,
+                (h - 1) as f32,
+                radius,
+                1.0,
+                0x32FF_FFFF,
+            );
+        }
+    }
+
+    canvas.commit_to_window(hwnd, x, y, 255);
+    st.canvas = Some(canvas);
+}
+
+#[inline]
+fn w_or_min(w: i32) -> i32 {
+    w.max(180)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_box_row_item(
+    canvas: &mut LayeredCanvas,
+    row: &DisplayRowItem,
+    rc: RECT,
+    icon_px: i32,
+    view_mode: ViewMode,
+    theme: &BoxTheme,
+    is_sel: bool,
+    is_hov: bool,
+    expanded_overlay: bool,
+) {
+    let rw = (rc.right - rc.left) as f32;
+    let rh = (rc.bottom - rc.top) as f32;
+
+    if is_sel {
+        let (fill_col, stroke_col) = if expanded_overlay {
+            (0xEE1A_335C, 0xFF60_A5FA)
+        } else {
+            (0x583B_82F6, 0xAA60_A5FA)
+        };
+        canvas.fill_round_rect(rc.left as f32, rc.top as f32, rw, rh, 6.0, fill_col);
+        canvas.stroke_round_rect(rc.left as f32, rc.top as f32, rw, rh, 6.0, 1.0, stroke_col);
+    } else if is_hov {
+        canvas.fill_round_rect(rc.left as f32, rc.top as f32, rw, rh, 6.0, 0x33FF_FFFF);
+    }
+
+    match view_mode {
+        ViewMode::Icon => {
+            let ix = rc.left + ((rc.right - rc.left) - icon_px) / 2;
+            let iy = rc.top + 6;
+            if let Some(ref bmp) = row.icon {
+                canvas.draw_icon_bitmap(bmp, ix, iy, icon_px, icon_px);
+            } else {
+                canvas.fill_round_rect(
+                    ix as f32,
+                    iy as f32,
+                    icon_px as f32,
+                    icon_px as f32,
+                    6.0,
+                    0x55FF_FFFF,
+                );
+            }
+            if theme.show_lnk_arrow && row.item.is_shortcut {
+                let badge = (icon_px as f32 * 0.34).clamp(11.0, 16.0);
+                canvas.draw_shortcut_badge(ix as f32, (iy + icon_px) as f32 - badge, badge);
+            }
+            if !theme.only_icon {
+                let label_top = iy + icon_px + 3;
+                let label_h = (rc.bottom - label_top - 2).max(14) as f32;
+                canvas.draw_text(
+                    &row.item.display_name,
+                    (rc.left + 2) as f32,
+                    label_top as f32,
+                    (rw - 4.0).max(12.0),
+                    label_h,
+                    &theme.icon_font_name,
+                    theme.icon_font_size as f32,
+                    make_argb(100, theme.icon_font_color),
+                    AlignH::Center,
+                    AlignV::Near,
+                    theme.icon_font_shadow,
+                    false,
+                );
+            }
+        }
+        ViewMode::List => {
+            let ix = rc.left + 6;
+            let iy = rc.top + ((rc.bottom - rc.top) - icon_px) / 2;
+            if let Some(ref bmp) = row.icon {
+                canvas.draw_icon_bitmap(bmp, ix, iy, icon_px, icon_px);
+            }
+            if theme.show_lnk_arrow && row.item.is_shortcut {
+                canvas.draw_shortcut_badge(ix as f32, (iy + icon_px - 10) as f32, 10.0);
+            }
+            if !theme.only_icon {
+                canvas.draw_text(
+                    &row.item.display_name,
+                    (ix + icon_px + 8) as f32,
+                    rc.top as f32,
+                    (rw - icon_px as f32 - 20.0).max(20.0),
+                    rh,
+                    &theme.icon_font_name,
+                    theme.icon_font_size as f32,
+                    make_argb(100, theme.icon_font_color),
+                    AlignH::Near,
+                    AlignV::Center,
+                    theme.icon_font_shadow,
+                    true,
+                );
+            }
+        }
+    }
+}
+
+fn recompute_layout(st: &mut BoxViewState) {
+    let w = st.data.width.max(180);
+    let right_pad = 8;
+    let btn_y = (TITLE_HEIGHT - BTN_SIZE) / 2;
+    let btns = [
+        HeaderBtn::Menu,
+        HeaderBtn::ViewMode,
+        HeaderBtn::Collapse,
+        HeaderBtn::Lock,
+    ];
+    for (i, b) in btns.iter().enumerate() {
+        let bx = w - right_pad - (i as i32 + 1) * (BTN_SIZE + 2);
+        st.btn_rects[3 - i] = (
+            *b,
+            RECT {
+                left: bx,
+                top: btn_y,
+                right: bx + BTN_SIZE,
+                bottom: btn_y + BTN_SIZE,
+            },
+        );
+    }
+
+    st.tab_rects.clear();
+    if st.data.tabs.len() > 1 {
+        let count = st.data.tabs.len() as i32;
+        let avail = (w - 16).max(60);
+        let tw = (avail / count).clamp(24, 130);
+        for i in 0..st.data.tabs.len() {
+            let tx = 8 + (i as i32) * tw;
+            st.tab_rects.push(RECT {
+                left: tx,
+                top: TITLE_HEIGHT,
+                right: tx + tw - 2,
+                bottom: TITLE_HEIGHT + TAB_BAR_HEIGHT,
+            });
+        }
+    }
+
+    let content_top = if st.data.tabs.len() > 1 {
+        TITLE_HEIGHT + TAB_BAR_HEIGHT + 6
+    } else {
+        TITLE_HEIGHT + 6
+    };
+    let h = effective_height(&st.data, st.hover_expanded_temp);
+    let view_h = (h - content_top - 6).max(1);
+
+    st.layout_items.clear();
+    st.group_banners.clear();
+
+    let now = Local::now();
+    let pad_x = 10;
+    let usable_w = (w - pad_x * 2 - 6).max(40);
+    let (cell_w, cell_h) = match st.data.view_mode {
+        ViewMode::Icon => {
+            let (cw, ch) = st.data.icon_size.cell_size();
+            let icon_px = st.data.icon_size.pixel_size();
+            if st.theme.only_icon {
+                (cw, icon_px + 18)
+            } else {
+                let two_lines_min = (st.theme.icon_font_size.max(9) as i32 * 11 / 4).max(34);
+                let min_cell_h = 6 + icon_px + 3 + two_lines_min + 4;
+                (cw, ch.max(min_cell_h))
+            }
+        }
+        ViewMode::List => (usable_w, 30),
+    };
+    let cols = match st.data.view_mode {
+        ViewMode::Icon => (usable_w / cell_w).max(1),
+        ViewMode::List => 1,
+    };
+
+    let mut cur_y = content_top;
+    let mut cur_col = 0;
+    let mut last_group: Option<TimeGroup> = None;
+
+    for item in &st.items {
+        if st.data.group_by_time && !item.is_virtual {
+            let g = TimeGroup::from_timestamp(item.modified, now);
+            if last_group != Some(g) {
+                if cur_col != 0 {
+                    cur_y += cell_h + 4;
+                    cur_col = 0;
+                }
+                st.group_banners.push(GroupBanner {
+                    label: g.label().to_string(),
+                    y: cur_y,
+                });
+                cur_y += 24;
+                last_group = Some(g);
+            }
+        }
+
+        let ix = pad_x + cur_col * cell_w;
+        let iy = cur_y;
+        let icon = st.icons.get(&item.path).cloned();
+        st.layout_items.push(DisplayRowItem {
+            item: item.clone(),
+            icon,
+            rect: RECT {
+                left: ix,
+                top: iy,
+                right: ix + cell_w - 2,
+                bottom: iy + cell_h - 2,
+            },
+        });
+
+        cur_col += 1;
+        if cur_col >= cols {
+            cur_col = 0;
+            cur_y += cell_h + 4;
+        }
+    }
+    if cur_col != 0 {
+        cur_y += cell_h + 4;
+    }
+
+    st.content_height = (cur_y - content_top).max(0);
+    let max_scroll = (st.content_height - view_h).max(0);
+    st.scroll_y = st.scroll_y.clamp(0, max_scroll);
+}
+
+fn darken_rgb(rgb: u32, delta: u8) -> u32 {
+    let r = ((rgb >> 16) & 0xFF) as u8;
+    let g = ((rgb >> 8) & 0xFF) as u8;
+    let b = (rgb & 0xFF) as u8;
+    let nr = r.saturating_sub(delta) as u32;
+    let ng = g.saturating_sub(delta) as u32;
+    let nb = b.saturating_sub(delta) as u32;
+    (nr << 16) | (ng << 8) | nb
+}
+
+fn pt_in_rect(rc: &RECT, x: i32, y: i32) -> bool {
+    x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+}
+
+fn lparam_xy(lparam: LPARAM) -> (i32, i32) {
+    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    (x, y)
+}
+
+unsafe extern "system" fn box_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: Rc pointer stored in GWLP_USERDATA is owned across window lifetime and freed on WM_DESTROY.
+    unsafe {
+        if msg == WM_CREATE {
+            let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            return LRESULT(0);
+        }
+
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<BoxViewState>;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+
+        if msg == WM_DESTROY {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = Rc::from_raw(ptr);
+            return LRESULT(0);
+        }
+
+        let state_rc = Rc::from_raw(ptr);
+        let result = handle_box_msg(hwnd, msg, wparam, lparam, &state_rc);
+        let _ = Rc::into_raw(state_rc);
+        result
+    }
+}
+
+fn hit_test_resize_edge(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    locked: bool,
+    collapsed: bool,
+) -> Option<ResizeEdge> {
+    if locked || collapsed {
+        return None;
+    }
+    let left = x < RESIZE_BORDER;
+    let right = x >= w - RESIZE_BORDER;
+    let top = y < RESIZE_BORDER;
+    let bottom = y >= h - RESIZE_BORDER;
+    match (left, top, right, bottom) {
+        (true, true, _, _) => Some(ResizeEdge::TopLeft),
+        (_, true, true, _) => Some(ResizeEdge::TopRight),
+        (true, _, _, true) => Some(ResizeEdge::BottomLeft),
+        (_, _, true, true) => Some(ResizeEdge::BottomRight),
+        (true, _, _, _) => Some(ResizeEdge::Left),
+        (_, _, true, _) => Some(ResizeEdge::Right),
+        (_, true, _, _) => Some(ResizeEdge::Top),
+        (_, _, _, true) => Some(ResizeEdge::Bottom),
+        _ => None,
+    }
+}
+
+#[inline]
+fn modifier_keys() -> (bool, bool) {
+    unsafe {
+        let ctrl = ((GetKeyState(0x11) as u16) & 0x8000) != 0;
+        let shift = ((GetKeyState(0x10) as u16) & 0x8000) != 0;
+        (ctrl, shift)
+    }
+}
+
+#[inline]
+fn box_content_top(data: &DeskBox) -> i32 {
+    if data.tabs.len() > 1 {
+        TITLE_HEIGHT + TAB_BAR_HEIGHT
+    } else {
+        TITLE_HEIGHT
+    }
+}
+
+fn select_all_items(st: &mut BoxViewState) {
+    st.selected_paths.clear();
+    let mut first_idx = None;
+    for (idx, row) in st.layout_items.iter().enumerate() {
+        if row.item.name != ".." {
+            if first_idx.is_none() {
+                first_idx = Some(idx);
+            }
+            st.selected_paths.insert(row.item.path.clone());
+        }
+    }
+    st.selection_anchor = first_idx;
+}
+
+fn selected_items_in_order(st: &BoxViewState) -> Vec<DesktopItem> {
+    st.layout_items
+        .iter()
+        .filter(|r| r.item.name != ".." && st.selected_paths.contains(&r.item.path))
+        .map(|r| r.item.clone())
+        .collect()
+}
+
+fn finish_drag_op(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
+    let op = {
+        let mut st = state_rc.borrow_mut();
+        st.drag_op.take()
+    };
+    let Some(op) = op else {
+        return;
+    };
+    unsafe {
+        let _ = ReleaseCapture();
+    }
+    match op {
+        DragOp::Move { moved, .. } => {
+            if !moved {
+                return;
+            }
+            let (box_id, x, y, w, h, others, dispatcher) = {
+                let st = state_rc.borrow();
+                (
+                    st.box_id.clone(),
+                    st.data.x,
+                    st.data.y,
+                    st.data.width,
+                    st.data.height,
+                    st.other_boxes.clone(),
+                    st.dispatcher.clone(),
+                )
+            };
+            let cx = x + w / 2;
+            let cy = y + TITLE_HEIGHT / 2;
+            let mut merge_target = None;
+            for (oid, _, orc) in others {
+                if cx >= orc.left
+                    && cx <= orc.right
+                    && cy >= orc.top
+                    && cy <= orc.top + TITLE_HEIGHT + 8
+                {
+                    merge_target = Some(oid);
+                    break;
+                }
+            }
+            if let Some(target_id) = merge_target {
+                dispatcher.dispatch(AppAction::MergeBoxes {
+                    source_id: box_id,
+                    target_id,
+                });
+            } else {
+                dispatcher.dispatch(AppAction::UpdateBoxGeometry {
+                    box_id,
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                });
+            }
+        }
+        DragOp::Resize { .. } => {
+            render_state(hwnd, state_rc);
+            let (box_id, x, y, w, h, dispatcher) = {
+                let st = state_rc.borrow();
+                (
+                    st.box_id.clone(),
+                    st.data.x,
+                    st.data.y,
+                    st.data.width,
+                    st.data.height,
+                    st.dispatcher.clone(),
+                )
+            };
+            dispatcher.dispatch(AppAction::UpdateBoxGeometry {
+                box_id,
+                x,
+                y,
+                width: w,
+                height: h,
+            });
+        }
+        DragOp::SelectBox { .. } => {
+            render_state(hwnd, state_rc);
+        }
+    }
+}
+
+unsafe fn handle_box_msg(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    state_rc: &Rc<RefCell<BoxViewState>>,
+) -> LRESULT {
+    match msg {
+        WM_WINDOWPOSCHANGING => {
+            let (peek, locked) = {
+                let st = state_rc.borrow();
+                (st.peek_topmost, st.data.locked && st.drag_op.is_none())
+            };
+            // SAFETY: `lparam` points to `WINDOWPOS`.
+            let wp = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
+            if !peek {
+                wp.hwndInsertAfter = HWND_BOTTOM;
+            }
+            if locked {
+                wp.flags |= SWP_NOMOVE | SWP_NOSIZE;
+            }
+            let _ = SWP_NOACTIVATE;
+            let _ = SWP_NOZORDER;
+            LRESULT(0)
+        }
+        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+        WM_SETCURSOR => {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+                let _ = ScreenToClient(hwnd, &mut pt);
+            }
+            let edge = {
+                let st = state_rc.borrow();
+                if let Some(DragOp::Resize { edge, .. }) = st.drag_op {
+                    Some(edge)
+                } else {
+                    let h = effective_height(&st.data, st.hover_expanded_temp);
+                    let collapsed =
+                        st.data.collapsed && !st.data.pinned_expanded && !st.hover_expanded_temp;
+                    let on_btn = st
+                        .btn_rects
+                        .iter()
+                        .any(|(_, rc)| pt_in_rect(rc, pt.x, pt.y));
+                    if on_btn {
+                        None
+                    } else {
+                        hit_test_resize_edge(
+                            pt.x,
+                            pt.y,
+                            st.data.width,
+                            h,
+                            st.data.locked,
+                            collapsed,
+                        )
+                    }
+                }
+            };
+            let cursor_id = match edge {
+                Some(ResizeEdge::Left | ResizeEdge::Right) => IDC_SIZEWE,
+                Some(ResizeEdge::Top | ResizeEdge::Bottom) => IDC_SIZENS,
+                Some(ResizeEdge::TopLeft | ResizeEdge::BottomRight) => IDC_SIZENWSE,
+                Some(ResizeEdge::TopRight | ResizeEdge::BottomLeft) => IDC_SIZENESW,
+                None => IDC_ARROW,
+            };
+            unsafe {
+                if let Ok(hc) = LoadCursorW(None, cursor_id) {
+                    let _ = SetCursor(hc);
+                }
+            }
+            LRESULT(1)
+        }
+        WM_MOUSEMOVE => {
+            let drag_kind = {
+                let st = state_rc.borrow();
+                st.drag_op.as_ref().map(|op| match op {
+                    DragOp::Move {
+                        start_cursor,
+                        orig_x,
+                        orig_y,
+                        moved,
+                    } => (
+                        0u8,
+                        *start_cursor,
+                        *orig_x,
+                        *orig_y,
+                        *moved,
+                        None,
+                        RECT::default(),
+                    ),
+                    DragOp::Resize {
+                        edge,
+                        start_cursor,
+                        orig_rect,
+                    } => (1u8, *start_cursor, 0, 0, false, Some(*edge), *orig_rect),
+                    DragOp::SelectBox { .. } => {
+                        (2u8, POINT::default(), 0, 0, false, None, RECT::default())
+                    }
+                })
+            };
+            if let Some((kind, start_cursor, orig_x, orig_y, moved, edge_opt, orig_rect)) =
+                drag_kind
+            {
+                let mut cur = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut cur);
+                }
+                match kind {
+                    0 => {
+                        let dx = cur.x - start_cursor.x;
+                        let dy = cur.y - start_cursor.y;
+                        let nx = orig_x + dx;
+                        let ny = orig_y + dy;
+                        let is_moved = moved || dx.abs() > 3 || dy.abs() > 3;
+                        let mut st = state_rc.borrow_mut();
+                        st.data.x = nx;
+                        st.data.y = ny;
+                        if let Some(DragOp::Move {
+                            moved: ref mut m, ..
+                        }) = st.drag_op
+                        {
+                            *m = is_moved;
+                        }
+                        if let Some(ref c) = st.canvas {
+                            c.commit_to_window(hwnd, nx, ny, 255);
+                        }
+                    }
+                    1 => {
+                        let edge = edge_opt.unwrap_or(ResizeEdge::Right);
+                        let dx = cur.x - start_cursor.x;
+                        let dy = cur.y - start_cursor.y;
+                        let min_w = 180;
+                        let min_h = TITLE_HEIGHT + 40;
+                        let mut nx = orig_rect.left;
+                        let mut ny = orig_rect.top;
+                        let mut nr = orig_rect.right;
+                        let mut nb = orig_rect.bottom;
+
+                        match edge {
+                            ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft => {
+                                nx = (orig_rect.left + dx).min(orig_rect.right - min_w);
+                            }
+                            ResizeEdge::Right | ResizeEdge::TopRight | ResizeEdge::BottomRight => {
+                                nr = (orig_rect.right + dx).max(orig_rect.left + min_w);
+                            }
+                            _ => {}
+                        }
+                        match edge {
+                            ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight => {
+                                ny = (orig_rect.top + dy).min(orig_rect.bottom - min_h);
+                            }
+                            ResizeEdge::Bottom
+                            | ResizeEdge::BottomLeft
+                            | ResizeEdge::BottomRight => {
+                                nb = (orig_rect.bottom + dy).max(orig_rect.top + min_h);
+                            }
+                            _ => {}
+                        }
+
+                        let nw = (nr - nx).max(min_w);
+                        let nh = (nb - ny).max(min_h);
+                        let now_ms = unsafe { GetTickCount64() };
+                        let should_render = {
+                            let mut st = state_rc.borrow_mut();
+                            let changed = st.data.x != nx
+                                || st.data.y != ny
+                                || st.data.width != nw
+                                || st.data.height != nh;
+                            st.data.x = nx;
+                            st.data.y = ny;
+                            st.data.width = nw;
+                            st.data.height = nh;
+                            if changed && now_ms.saturating_sub(st.last_drag_render_ms) >= 12 {
+                                st.last_drag_render_ms = now_ms;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if should_render {
+                            render_state(hwnd, state_rc);
+                        }
+                    }
+                    _ => {
+                        let (mut cx, mut cy) = lparam_xy(lparam);
+                        let now_ms = unsafe { GetTickCount64() };
+                        let should_render = {
+                            let mut st = state_rc.borrow_mut();
+                            let h = effective_height(&st.data, st.hover_expanded_temp);
+                            let ctop = box_content_top(&st.data);
+                            cx = cx.clamp(2, (st.data.width - 2).max(2));
+                            cy = cy.clamp(ctop, (h - 2).max(ctop));
+
+                            let mut was_moved = false;
+                            if let Some(mut drag) = st.drag_op.take() {
+                                if let DragOp::SelectBox {
+                                    start_client,
+                                    ref mut cur_client,
+                                    ctrl,
+                                    shift,
+                                    ref base_selected,
+                                    ref mut moved,
+                                } = drag
+                                {
+                                    *cur_client = POINT { x: cx, y: cy };
+                                    let dx = (cx - start_client.x).abs();
+                                    let dy = (cy - start_client.y).abs();
+                                    if *moved || dx > 3 || dy > 3 {
+                                        *moved = true;
+                                        was_moved = true;
+                                        let sel_l = start_client.x.min(cx);
+                                        let sel_r = start_client.x.max(cx);
+                                        let sel_t = start_client.y.min(cy) + st.scroll_y;
+                                        let sel_b = start_client.y.max(cy) + st.scroll_y;
+
+                                        let mut next = if ctrl || shift {
+                                            base_selected.clone()
+                                        } else {
+                                            HashSet::new()
+                                        };
+                                        for row in &st.layout_items {
+                                            if row.item.name == ".." {
+                                                continue;
+                                            }
+                                            let rc = &row.rect;
+                                            if rc.left < sel_r
+                                                && rc.right > sel_l
+                                                && rc.top < sel_b
+                                                && rc.bottom > sel_t
+                                            {
+                                                if ctrl && base_selected.contains(&row.item.path) {
+                                                    next.remove(&row.item.path);
+                                                } else {
+                                                    next.insert(row.item.path.clone());
+                                                }
+                                            }
+                                        }
+                                        st.selected_paths = next;
+                                    }
+                                }
+                                st.drag_op = Some(drag);
+                            }
+                            if was_moved && now_ms.saturating_sub(st.last_drag_render_ms) >= 12 {
+                                st.last_drag_render_ms = now_ms;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if should_render {
+                            render_state(hwnd, state_rc);
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
+
+            let (x, y) = lparam_xy(lparam);
+            let mut need_render = false;
+            let mut action_to_send: Option<AppAction> = None;
+            {
+                let mut st = state_rc.borrow_mut();
+                if !st.tracking_leave {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    unsafe {
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                    st.tracking_leave = true;
+                }
+                if !st.mouse_inside {
+                    st.mouse_inside = true;
+                    need_render = true;
+                }
+                if st.auto_expand_on_hover
+                    && st.data.collapsed
+                    && !st.data.pinned_expanded
+                    && !st.hover_expanded_temp
+                    && y < TITLE_HEIGHT
+                {
+                    st.hover_expanded_temp = true;
+                    action_to_send = Some(AppAction::SetBoxHoverExpand {
+                        box_id: st.box_id.clone(),
+                        expanded: true,
+                    });
+                    need_render = true;
+                }
+
+                let new_btn = st
+                    .btn_rects
+                    .iter()
+                    .find(|(_, rc)| pt_in_rect(rc, x, y))
+                    .map(|(b, _)| *b);
+                if new_btn != st.hovered_btn {
+                    st.hovered_btn = new_btn;
+                    need_render = true;
+                }
+
+                let new_tab = st.tab_rects.iter().position(|rc| pt_in_rect(rc, x, y));
+                if new_tab != st.hovered_tab {
+                    st.hovered_tab = new_tab;
+                    if let Some(ti) = new_tab {
+                        if st.auto_switch_tab_on_hover && ti != st.data.active_tab {
+                            action_to_send = Some(AppAction::SwitchTab {
+                                box_id: st.box_id.clone(),
+                                tab_idx: ti,
+                            });
+                        }
+                    }
+                    need_render = true;
+                }
+
+                let content_top = if st.data.tabs.len() > 1 {
+                    TITLE_HEIGHT + TAB_BAR_HEIGHT
+                } else {
+                    TITLE_HEIGHT
+                };
+                let new_item = if y >= content_top {
+                    let vy = y + st.scroll_y;
+                    st.layout_items
+                        .iter()
+                        .position(|row| pt_in_rect(&row.rect, x, vy))
+                } else {
+                    None
+                };
+                if new_item != st.hovered_idx {
+                    st.hovered_idx = new_item;
+                    need_render = true;
+                }
+            }
+            if let Some(act) = action_to_send {
+                let disp = state_rc.borrow().dispatcher.clone();
+                disp.dispatch(act);
+            }
+            if need_render {
+                render_state(hwnd, state_rc);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            if state_rc.borrow().drag_op.is_some() {
+                finish_drag_op(hwnd, state_rc);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE | WM_MOUSEHOVER => {
+            if state_rc.borrow().drag_op.is_some() {
+                return LRESULT(0);
+            }
+            let mut action_to_send = None;
+            {
+                let mut st = state_rc.borrow_mut();
+                st.tracking_leave = false;
+                st.mouse_inside = false;
+                st.hovered_btn = None;
+                st.hovered_tab = None;
+                st.hovered_idx = None;
+                if st.hover_expanded_temp {
+                    st.hover_expanded_temp = false;
+                    action_to_send = Some(AppAction::SetBoxHoverExpand {
+                        box_id: st.box_id.clone(),
+                        expanded: false,
+                    });
+                }
+            }
+            if let Some(act) = action_to_send {
+                let disp = state_rc.borrow().dispatcher.clone();
+                disp.dispatch(act);
+            }
+            render_state(hwnd, state_rc);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = lparam_xy(lparam);
+            let mut cur = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut cur);
+            }
+            let mut action: Option<AppAction> = None;
+            let mut open_menu = false;
+            let mut start_capture = false;
+            {
+                let mut st = state_rc.borrow_mut();
+                let h = effective_height(&st.data, st.hover_expanded_temp);
+                let collapsed =
+                    st.data.collapsed && !st.data.pinned_expanded && !st.hover_expanded_temp;
+
+                if let Some((btn, _)) = st.btn_rects.iter().find(|(_, rc)| pt_in_rect(rc, x, y)) {
+                    let box_id = st.box_id.clone();
+                    match btn {
+                        HeaderBtn::Lock => action = Some(AppAction::ToggleLock { box_id }),
+                        HeaderBtn::Collapse => action = Some(AppAction::ToggleCollapse { box_id }),
+                        HeaderBtn::ViewMode => {
+                            let next = match st.data.view_mode {
+                                ViewMode::Icon => ViewMode::List,
+                                ViewMode::List => ViewMode::Icon,
+                            };
+                            action = Some(AppAction::SetViewMode { box_id, mode: next });
+                        }
+                        HeaderBtn::Menu => open_menu = true,
+                    }
+                } else if let Some(edge) =
+                    hit_test_resize_edge(x, y, st.data.width, h, st.data.locked, collapsed)
+                {
+                    st.drag_op = Some(DragOp::Resize {
+                        edge,
+                        start_cursor: cur,
+                        orig_rect: RECT {
+                            left: st.data.x,
+                            top: st.data.y,
+                            right: st.data.x + st.data.width,
+                            bottom: st.data.y + h,
+                        },
+                    });
+                    st.last_drag_render_ms = 0;
+                    start_capture = true;
+                } else if !st.data.locked && y < TITLE_HEIGHT {
+                    st.drag_op = Some(DragOp::Move {
+                        start_cursor: cur,
+                        orig_x: st.data.x,
+                        orig_y: st.data.y,
+                        moved: false,
+                    });
+                    start_capture = true;
+                } else if let Some(ti) = st.tab_rects.iter().position(|rc| pt_in_rect(rc, x, y)) {
+                    if ti != st.data.active_tab {
+                        action = Some(AppAction::SwitchTab {
+                            box_id: st.box_id.clone(),
+                            tab_idx: ti,
+                        });
+                    }
+                } else {
+                    let content_top = box_content_top(&st.data);
+                    if y >= content_top {
+                        let vy = y + st.scroll_y;
+                        let hit_idx = st
+                            .layout_items
+                            .iter()
+                            .position(|row| pt_in_rect(&row.rect, x, vy));
+                        let (ctrl, shift) = modifier_keys();
+                        if let Some(idx) = hit_idx {
+                            let item_name = st.layout_items[idx].item.name.clone();
+                            let item_path = st.layout_items[idx].item.path.clone();
+                            if item_name == ".." {
+                                st.selected_paths.clear();
+                                st.selected_paths.insert(item_path);
+                                st.selection_anchor = Some(idx);
+                            } else if shift {
+                                let anchor = st
+                                    .selection_anchor
+                                    .unwrap_or(idx)
+                                    .min(st.layout_items.len().saturating_sub(1));
+                                let (lo, hi) = (anchor.min(idx), anchor.max(idx));
+                                if !ctrl {
+                                    st.selected_paths.clear();
+                                }
+                                let range_paths: Vec<PathBuf> = st.layout_items[lo..=hi]
+                                    .iter()
+                                    .filter(|r| r.item.name != "..")
+                                    .map(|r| r.item.path.clone())
+                                    .collect();
+                                for p in range_paths {
+                                    st.selected_paths.insert(p);
+                                }
+                                if st.selection_anchor.is_none() {
+                                    st.selection_anchor = Some(anchor);
+                                }
+                            } else if ctrl {
+                                if !st.selected_paths.remove(&item_path) {
+                                    st.selected_paths.insert(item_path);
+                                }
+                                st.selection_anchor = Some(idx);
+                            } else {
+                                st.selected_paths.clear();
+                                st.selected_paths.insert(item_path);
+                                st.selection_anchor = Some(idx);
+                            }
+                        } else {
+                            if !ctrl && !shift {
+                                st.selected_paths.clear();
+                                st.selection_anchor = None;
+                            }
+                            let base_selected = st.selected_paths.clone();
+                            st.drag_op = Some(DragOp::SelectBox {
+                                start_client: POINT { x, y },
+                                cur_client: POINT { x, y },
+                                ctrl,
+                                shift,
+                                base_selected,
+                                moved: false,
+                            });
+                            st.last_drag_render_ms = 0;
+                            start_capture = true;
+                        }
+                    }
+                }
+            }
+            if start_capture {
+                unsafe {
+                    let _ = SetCapture(hwnd);
+                }
+                render_state(hwnd, state_rc);
+            } else if let Some(act) = action {
+                let disp = state_rc.borrow().dispatcher.clone();
+                disp.dispatch(act);
+            } else if open_menu {
+                show_box_context_menu(hwnd, state_rc, Vec::new());
+            } else {
+                render_state(hwnd, state_rc);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            let (x, y) = lparam_xy(lparam);
+            let mut action: Option<AppAction> = None;
+            {
+                let st = state_rc.borrow();
+                if st.btn_rects.iter().any(|(_, rc)| pt_in_rect(rc, x, y)) {
+                    return LRESULT(0);
+                }
+                if (RESIZE_BORDER..TITLE_HEIGHT).contains(&y) {
+                    action = Some(AppAction::ToggleCollapse {
+                        box_id: st.box_id.clone(),
+                    });
+                } else {
+                    let vy = y + st.scroll_y;
+                    if let Some(idx) = st
+                        .layout_items
+                        .iter()
+                        .position(|row| pt_in_rect(&row.rect, x, vy))
+                    {
+                        let item = &st.layout_items[idx].item;
+                        action = Some(AppAction::OpenItem {
+                            box_id: Some(st.box_id.clone()),
+                            path: item.path.clone(),
+                            is_dir: item.is_dir,
+                        });
+                    }
+                }
+            }
+            if let Some(act) = action {
+                let disp = state_rc.borrow().dispatcher.clone();
+                disp.dispatch(act);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = lparam_xy(lparam);
+            let selected_items = {
+                let mut st = state_rc.borrow_mut();
+                let content_top = box_content_top(&st.data);
+                if y >= content_top {
+                    let vy = y + st.scroll_y;
+                    if let Some(idx) = st
+                        .layout_items
+                        .iter()
+                        .position(|row| pt_in_rect(&row.rect, x, vy))
+                    {
+                        let item = st.layout_items[idx].item.clone();
+                        if item.name == ".." {
+                            Vec::new()
+                        } else {
+                            if !st.selected_paths.contains(&item.path) {
+                                st.selected_paths.clear();
+                                st.selected_paths.insert(item.path.clone());
+                                st.selection_anchor = Some(idx);
+                            }
+                            let selected = selected_items_in_order(&st);
+                            if selected.is_empty() {
+                                vec![item]
+                            } else {
+                                selected
+                            }
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                }
+            };
+            render_state(hwnd, state_rc);
+            show_box_context_menu(hwnd, state_rc, selected_items);
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            let (ctrl, _) = modifier_keys();
+            let mut need_render = false;
+            let mut dispatch_act = None;
+            {
+                let mut st = state_rc.borrow_mut();
+                if vk == 0x41 && ctrl {
+                    select_all_items(&mut st);
+                    need_render = true;
+                } else if vk == 0x1B && !st.selected_paths.is_empty() {
+                    st.selected_paths.clear();
+                    st.selection_anchor = None;
+                    need_render = true;
+                } else if vk == 0x2E && !st.selected_paths.is_empty() {
+                    let paths: Vec<PathBuf> = selected_items_in_order(&st)
+                        .into_iter()
+                        .map(|it| it.path)
+                        .collect();
+                    if !paths.is_empty() {
+                        dispatch_act = Some(AppAction::ItemCommand {
+                            cmd: ItemMenuCmd::DeleteToRecycleBin,
+                            box_id: Some(st.box_id.clone()),
+                            paths,
+                        });
+                    }
+                }
+            }
+            if let Some(act) = dispatch_act {
+                let disp = state_rc.borrow().dispatcher.clone();
+                disp.dispatch(act);
+            }
+            if need_render {
+                render_state(hwnd, state_rc);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            {
+                let mut st = state_rc.borrow_mut();
+                let content_top = if st.data.tabs.len() > 1 {
+                    TITLE_HEIGHT + TAB_BAR_HEIGHT
+                } else {
+                    TITLE_HEIGHT
+                };
+                let h = effective_height(&st.data, st.hover_expanded_temp);
+                let view_h = (h - content_top - 6).max(1);
+                let max_scroll = (st.content_height - view_h).max(0);
+                let step = -(delta / 120) * 48;
+                st.scroll_y = (st.scroll_y + step).clamp(0, max_scroll);
+            }
+            render_state(hwnd, state_rc);
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut _);
+            let mut files = Vec::new();
+            // SAFETY: Queries dropped file list and always calls DragFinish.
+            unsafe {
+                let count = DragQueryFileW(hdrop, u32::MAX, None);
+                for i in 0..count {
+                    let needed = DragQueryFileW(hdrop, i, None);
+                    if needed > 0 {
+                        let mut buf = vec![0u16; needed as usize + 1];
+                        let copied = DragQueryFileW(hdrop, i, Some(&mut buf));
+                        if copied > 0 {
+                            files.push(PathBuf::from(String::from_utf16_lossy(
+                                &buf[..copied as usize],
+                            )));
+                        }
+                    }
+                }
+                DragFinish(hdrop);
+            }
+            if !files.is_empty() {
+                let (box_id, disp) = {
+                    let st = state_rc.borrow();
+                    (st.box_id.clone(), st.dispatcher.clone())
+                };
+                disp.dispatch(AppAction::DropFilesToBox { box_id, files });
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Builds and shows either the item context menu or the box management menu.
+/// Note: borrows `state_rc` ONLY briefly to read snapshot metadata before calling `TrackPopupMenu`.
+fn show_box_context_menu(
+    hwnd: HWND,
+    state_rc: &Rc<RefCell<BoxViewState>>,
+    selected_items: Vec<DesktopItem>,
+) {
+    let (data, others, has_selection, has_items, disp) = {
+        let st = state_rc.borrow();
+        (
+            st.data.clone(),
+            st.other_boxes.clone(),
+            !st.selected_paths.is_empty(),
+            st.layout_items.iter().any(|r| r.item.name != ".."),
+            st.dispatcher.clone(),
+        )
+    };
+
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+
+    if !selected_items.is_empty() {
+        let count = selected_items.len();
+        let multi = count > 1;
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            if multi {
+                let info = HSTRING::from(format!("已选中 {count} 项"));
+                let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(info.as_ptr()));
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let open_lbl = HSTRING::from(format!("打开选中项 ({count})"));
+                let _ = AppendMenuW(menu, MF_STRING, 1, PCWSTR(open_lbl.as_ptr()));
+            } else {
+                let _ = AppendMenuW(menu, MF_STRING, 1, w!("打开"));
+                let _ = AppendMenuW(menu, MF_STRING, 2, w!("以管理员身份运行"));
+                let _ = AppendMenuW(menu, MF_STRING, 3, w!("打开文件所在位置"));
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+            // Move selected item(s) to another organizer box submenu
+            let mut move_targets: Vec<(usize, String)> = Vec::new();
+            if !others.is_empty() {
+                if let Ok(sub) = CreatePopupMenu() {
+                    for (idx, (oid, otitle, _)) in others.iter().enumerate() {
+                        let cmd_id = 100 + idx;
+                        let wname = HSTRING::from(otitle.as_str());
+                        let _ = AppendMenuW(sub, MF_STRING, cmd_id, PCWSTR(wname.as_ptr()));
+                        move_targets.push((cmd_id, oid.clone()));
+                    }
+                    let move_lbl = if multi {
+                        HSTRING::from(format!("移动 {count} 项到盒子"))
+                    } else {
+                        HSTRING::from("移动到盒子")
+                    };
+                    let _ = InsertMenuW(
+                        menu,
+                        u32::MAX,
+                        MF_BYPOSITION | MF_POPUP,
+                        sub.0 as usize,
+                        PCWSTR(move_lbl.as_ptr()),
+                    );
+                }
+            }
+
+            if !multi {
+                let _ = AppendMenuW(menu, MF_STRING, 4, w!("重命名"));
+            }
+            let copy_lbl = if multi {
+                HSTRING::from(format!("复制完整路径 ({count})"))
+            } else {
+                HSTRING::from("复制完整路径")
+            };
+            let _ = AppendMenuW(menu, MF_STRING, 5, PCWSTR(copy_lbl.as_ptr()));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let del_lbl = if multi {
+                HSTRING::from(format!("删除到回收站 ({count} 项)"))
+            } else {
+                HSTRING::from("删除到回收站")
+            };
+            let _ = AppendMenuW(menu, MF_STRING, 6, PCWSTR(del_lbl.as_ptr()));
+            if !multi {
+                let _ = AppendMenuW(menu, MF_STRING, 7, w!("属性"));
+            }
+
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+
+            let id = cmd.0 as usize;
+            if let Some((_, target_box_id)) = move_targets.into_iter().find(|(cid, _)| *cid == id) {
+                disp.dispatch(AppAction::MoveItemsToBox {
+                    item_names: selected_items.into_iter().map(|it| it.name).collect(),
+                    target_box_id,
+                });
+                return;
+            }
+            let mapped = match id {
+                1 => Some(ItemMenuCmd::Open),
+                2 => Some(ItemMenuCmd::OpenAsAdmin),
+                3 => Some(ItemMenuCmd::OpenInExplorer),
+                4 => Some(ItemMenuCmd::Rename),
+                5 => Some(ItemMenuCmd::CopyPath),
+                6 => Some(ItemMenuCmd::DeleteToRecycleBin),
+                7 => Some(ItemMenuCmd::Properties),
+                _ => None,
+            };
+            if let Some(c) = mapped {
+                disp.dispatch(AppAction::ItemCommand {
+                    cmd: c,
+                    box_id: Some(data.id),
+                    paths: selected_items.into_iter().map(|it| it.path).collect(),
+                });
+            }
+        }
+        return;
+    }
+
+    // Box management menu
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(menu, MF_STRING, 10, w!("整理桌面"));
+        let _ = AppendMenuW(menu, MF_STRING, 11, w!("刷新当前盒子"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, 12, w!("创建盒子"));
+        let _ = AppendMenuW(menu, MF_STRING, 13, w!("创建映射盒子..."));
+        if matches!(
+            data.active_tab_ref().map(|t| &t.source),
+            Some(BoxSource::MapFolder { .. })
+        ) {
+            let _ = AppendMenuW(menu, MF_STRING, 14, w!("在映射目录中新建文件夹"));
+        }
+        if has_items || has_selection {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            if has_items {
+                let _ = AppendMenuW(menu, MF_STRING, 15, w!("全选本页内容 (Ctrl+A)"));
+            }
+            if has_selection {
+                let _ = AppendMenuW(menu, MF_STRING, 16, w!("取消选择"));
+            }
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+        if let Ok(view_sub) = CreatePopupMenu() {
+            let _ = AppendMenuW(view_sub, MF_STRING, 20, w!("大图标"));
+            let _ = AppendMenuW(view_sub, MF_STRING, 21, w!("中等图标"));
+            let _ = AppendMenuW(view_sub, MF_STRING, 22, w!("小图标"));
+            let _ = AppendMenuW(view_sub, MF_STRING, 23, w!("列表视图"));
+            let checked = match data.view_mode {
+                ViewMode::List => 23,
+                ViewMode::Icon => match data.icon_size {
+                    IconSize::Large => 20,
+                    IconSize::Medium => 21,
+                    IconSize::Small => 22,
+                },
+            };
+            let _ = CheckMenuItem(view_sub, checked, MF_CHECKED.0);
+            let _ = InsertMenuW(
+                menu,
+                u32::MAX,
+                MF_BYPOSITION | MF_POPUP,
+                view_sub.0 as usize,
+                w!("查看方式"),
+            );
+        }
+
+        if let Ok(sort_sub) = CreatePopupMenu() {
+            let _ = AppendMenuW(sort_sub, MF_STRING, 30, w!("名称"));
+            let _ = AppendMenuW(sort_sub, MF_STRING, 31, w!("大小"));
+            let _ = AppendMenuW(sort_sub, MF_STRING, 32, w!("项目类型"));
+            let _ = AppendMenuW(sort_sub, MF_STRING, 33, w!("修改日期"));
+            let _ = AppendMenuW(sort_sub, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(sort_sub, MF_STRING, 34, w!("按修改日期分组"));
+            let sort_id = match data.sort_kind {
+                SortKind::Name => 30,
+                SortKind::Size => 31,
+                SortKind::ItemType => 32,
+                SortKind::ModifiedTime => 33,
+            };
+            let _ = CheckMenuItem(sort_sub, sort_id, MF_CHECKED.0);
+            let _ = CheckMenuItem(
+                sort_sub,
+                34,
+                if data.group_by_time {
+                    MF_CHECKED.0
+                } else {
+                    MF_UNCHECKED.0
+                },
+            );
+            let _ = InsertMenuW(
+                menu,
+                u32::MAX,
+                MF_BYPOSITION | MF_POPUP,
+                sort_sub.0 as usize,
+                w!("排序与分组"),
+            );
+        }
+
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, 40, w!("重命名盒子..."));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING
+                | if data.locked {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            41,
+            w!("锁定位置与大小"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING
+                | if data.pinned_expanded {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            42,
+            w!("固定为展开状态"),
+        );
+
+        let mut merge_targets: Vec<(usize, String)> = Vec::new();
+        if !others.is_empty() {
+            if let Ok(merge_sub) = CreatePopupMenu() {
+                for (i, (oid, otitle, _)) in others.iter().enumerate() {
+                    let cid = 200 + i;
+                    let wname = HSTRING::from(otitle.as_str());
+                    let _ = AppendMenuW(merge_sub, MF_STRING, cid, PCWSTR(wname.as_ptr()));
+                    merge_targets.push((cid, oid.clone()));
+                }
+                let _ = InsertMenuW(
+                    menu,
+                    u32::MAX,
+                    MF_BYPOSITION | MF_POPUP,
+                    merge_sub.0 as usize,
+                    w!("合并到组合盒子"),
+                );
+            }
+        }
+        if data.tabs.len() > 1 {
+            let _ = AppendMenuW(menu, MF_STRING, 43, w!("脱离当前标签为独立盒子"));
+            let _ = AppendMenuW(menu, MF_STRING, 44, w!("分离所有组合标签"));
+        }
+
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, 45, w!("设置中心..."));
+        let _ = AppendMenuW(menu, MF_STRING, 46, w!("解散盒子"));
+
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+
+        let id = cmd.0 as usize;
+        if let Some((_, target_id)) = merge_targets.into_iter().find(|(cid, _)| *cid == id) {
+            disp.dispatch(AppAction::MergeBoxes {
+                source_id: data.id,
+                target_id,
+            });
+            return;
+        }
+        match id {
+            10 => disp.dispatch(AppAction::OrganizeDesktop),
+            11 => disp.dispatch(AppAction::RefreshAll),
+            12 => disp.dispatch(AppAction::CreateOrganizerBox),
+            13 => disp.dispatch(AppAction::CreateMapBox),
+            14 => disp.dispatch(AppAction::NewFolderInBox { box_id: data.id }),
+            15 => {
+                select_all_items(&mut state_rc.borrow_mut());
+                render_state(hwnd, state_rc);
+            }
+            16 => {
+                {
+                    let mut st = state_rc.borrow_mut();
+                    st.selected_paths.clear();
+                    st.selection_anchor = None;
+                }
+                render_state(hwnd, state_rc);
+            }
+            20 => {
+                disp.dispatch(AppAction::SetViewMode {
+                    box_id: data.id.clone(),
+                    mode: ViewMode::Icon,
+                });
+                disp.dispatch(AppAction::SetIconSize {
+                    box_id: data.id,
+                    size: IconSize::Large,
+                });
+            }
+            21 => {
+                disp.dispatch(AppAction::SetViewMode {
+                    box_id: data.id.clone(),
+                    mode: ViewMode::Icon,
+                });
+                disp.dispatch(AppAction::SetIconSize {
+                    box_id: data.id,
+                    size: IconSize::Medium,
+                });
+            }
+            22 => {
+                disp.dispatch(AppAction::SetViewMode {
+                    box_id: data.id.clone(),
+                    mode: ViewMode::Icon,
+                });
+                disp.dispatch(AppAction::SetIconSize {
+                    box_id: data.id,
+                    size: IconSize::Small,
+                });
+            }
+            23 => disp.dispatch(AppAction::SetViewMode {
+                box_id: data.id,
+                mode: ViewMode::List,
+            }),
+            30 => disp.dispatch(AppAction::SetSort {
+                box_id: data.id,
+                kind: SortKind::Name,
+                asc: if data.sort_kind == SortKind::Name {
+                    !data.sort_asc
+                } else {
+                    true
+                },
+            }),
+            31 => disp.dispatch(AppAction::SetSort {
+                box_id: data.id,
+                kind: SortKind::Size,
+                asc: if data.sort_kind == SortKind::Size {
+                    !data.sort_asc
+                } else {
+                    true
+                },
+            }),
+            32 => disp.dispatch(AppAction::SetSort {
+                box_id: data.id,
+                kind: SortKind::ItemType,
+                asc: if data.sort_kind == SortKind::ItemType {
+                    !data.sort_asc
+                } else {
+                    true
+                },
+            }),
+            33 => disp.dispatch(AppAction::SetSort {
+                box_id: data.id,
+                kind: SortKind::ModifiedTime,
+                asc: if data.sort_kind == SortKind::ModifiedTime {
+                    !data.sort_asc
+                } else {
+                    false
+                },
+            }),
+            34 => disp.dispatch(AppAction::ToggleGroupByTime { box_id: data.id }),
+            40 => disp.dispatch(AppAction::RenameBox { box_id: data.id }),
+            41 => disp.dispatch(AppAction::ToggleLock { box_id: data.id }),
+            42 => disp.dispatch(AppAction::TogglePinExpand { box_id: data.id }),
+            43 => disp.dispatch(AppAction::DetachTab {
+                box_id: data.id,
+                tab_idx: data.active_tab,
+            }),
+            44 => disp.dispatch(AppAction::SeparateAllTabs { box_id: data.id }),
+            45 => disp.dispatch(AppAction::OpenSettings { tab: 2 }),
+            46 => disp.dispatch(AppAction::DisbandBox { box_id: data.id }),
+            _ => {}
+        }
+    }
+}

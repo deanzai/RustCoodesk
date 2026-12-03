@@ -1,0 +1,56 @@
+# RustCoodesk
+
+基于 Rust (`x86_64-pc-windows-msvc`) 重写的 **Coodesker 桌面整理工具**——在不向 `explorer.exe` 注入系统钩子（消除 Win11 24H2 等环境下频繁闪退诱因）的前提下，复现桌面分区收纳、快速入口与原版配置兼容能力。
+
+## 核心功能
+
+- **零注入桌面宿主**：通过只读句柄探测定位 `Progman` / `WorkerW` / `SHELLDLL_DefView` / `SysListView32`，配合进程外 `SetWinEventHook` 与底层窗口 Z 序管理，避免因 `SetWindowsHookExW(WH_GETMESSAGE)` 注入资源管理器导致的闪退。
+- **桌面盒子与多标签整理**：
+  - 按内置或自定义分类规则自动归类桌面文件、快捷方式与文件夹；
+  - 支持盒子锁/解锁、各方向边缘平滑缩放、多选拖拽与移动、多标签页切换与文件夹映射（MapBox）；
+  - 未选中长文件名限制最多两行并以省略号结尾、避免末行被半截裁切；单选选中时在原位置上方展开完整名称。
+- **双击 Alt 快速盒子与双击桌面隐藏**：
+  - 双击 `Alt` 或快捷键在屏幕居中呼出快速盒子，支持即时搜索与切换；
+  - 双击桌面空白处隐藏所有收纳盒子与系统桌面图标，再次双击仅恢复盒子显示（保持原生散落桌面图标继续隐藏）。
+- **兼容原版 Coodesker 布局与离线运行**：
+  - 内置 Blowfish-LE ECB 编解码器（支持 `FindWindow` / `ShellExecute` 密钥及明文 JSON 回退），可直接读取或导入原版 `%APPDATA%\Coodesker\cache\desk.cache` 与 `layout\*.backup`，亦支持导出 `.backup` / `.rcbackup`；
+  - 彻底离线运行，不连接原版许可激活、在线更新或遥测服务器。
+
+## 安装与使用
+
+前往 [Releases](https://github.com/deanzai/RustCoodesk/releases) 下载：
+
+- **`RustCoodesk-Setup-x64.exe`**：原生 Windows 安装程序（默认安装至 `%LOCALAPPDATA%\RustCoodesk`，免管理员权限，支持开机自启、开始菜单快捷方式、自动迁移原版 Coodesker 布局及系统应用卸载）。
+- **`RustCoodesk-v0.1.0-win64-portable.zip`**：绿色便携压缩包，解压后直接双击 `rust-coodesk.exe` 即可运行。
+
+> 二进制采用静态 CRT (`+crt-static`) 编译，仅依赖 Windows 系统内置 DLL，无需额外安装 VC++ 运行库。
+
+### 常用命令行参数
+
+- `--restore-coodesker`：自动导入本地最新的原版 Coodesker 备份/缓存布局并启动；
+- `--smoke-check`：执行非 GUI 环境诊断，输出桌面枚举项、规则与窗口句柄状态；
+- `createSchedulerTask` / `deleteSchedulerTask`：开启或关闭当前用户级开机自启；
+- `activate` / `deactivate`：切换本地离线授权标志（纯本地配置写入）。
+
+## 目录结构
+
+- `src/`：Rust 主程序源码（UI 渲染、桌面宿主适配、Blowfish 布局导入导出、CLI/生命周期管理及 C ABI 导出层 [ffi.rs](src/ffi.rs)）
+- `tests/`：集成测试
+- `spec_coodesker.md`：基于 `rea` + 本地 Ghidra 12.2 逆向生成的《模块行为规约（Build Brief）》
+- `rust/installer/`：原生 Win32 GUI 安装/卸载程序源码
+- `rust/c_ref/`、`rust/coodesker-spec-rs/`、`rust/coodesk-native-abi/`：C 对照参考、`rust-anything` C ABI 桥接层与 MSVC 字节级差分测试基准
+
+## 从源码构建
+
+```powershell
+# 运行测试与检查
+cargo test
+cargo clippy --all-targets -- -D warnings
+
+# 构建独立免运行库版本
+$env:RUSTFLAGS = "-C target-feature=+crt-static"
+cargo build --release --bin rust-coodesk --target-dir target\dist-build
+
+# 构建安装向导
+cargo build --release --manifest-path rust\installer\Cargo.toml
+```

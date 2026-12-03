@@ -1,0 +1,270 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "C:\\Users\\Administrator\\rust-coodesk\\rust\\c_ref",
+  "unit": "coodesker_spec.c",
+  "language": "c",
+  "kind": "c-abi",
+  "crate_name": "coodesker-spec-rs",
+  "exports": [
+    {
+      "name": "coodesk_bf_get_output_length",
+      "file": "coodesker_spec.c",
+      "line": 112,
+      "params": [
+        {
+          "name": "input_len",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "size_t"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "size_t",
+      "prototype": "size_t coodesk_bf_get_output_length(size_t input_len)"
+    },
+    {
+      "name": "coodesk_bf_encode_ecb",
+      "file": "coodesker_spec.c",
+      "line": 118,
+      "params": [
+        {
+          "name": "key",
+          "ts_type": "bytes",
+          "optional": false,
+          "rest": false,
+          "native_type": "const uint8_t*"
+        },
+        {
+          "name": "key_len",
+          "ts_type": "len:0",
+          "optional": false,
+          "rest": false,
+          "native_type": "size_t"
+        },
+        {
+          "name": "in_buf",
+          "ts_type": "bytes",
+          "optional": false,
+          "rest": false,
+          "native_type": "const uint8_t*"
+        },
+        {
+          "name": "in_len",
+          "ts_type": "len:2",
+          "optional": false,
+          "rest": false,
+          "native_type": "size_t"
+        },
+        {
+          "name": "out_buf",
+          "ts_type": "buffer",
+          "optional": false,
+          "rest": false,
+          "native_type": "uint8_t*"
+        },
+        {
+          "name": "out_cap",
+          "ts_type": "len:4",
+          "optional": false,
+          "rest": false,
+          "native_type": "size_t"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int32_t",
+      "prototype": "int32_t coodesk_bf_encode_ecb( const uint8_t* key, size_t key_len, const uint8_t* in_buf, size_t in_len, uint8_t* out_buf, size_t out_cap )"
+    },
+    {
+      "name": "coodesk_bf_decode_ecb",
+      "file": "coodesker_spec.c",
+      "line": 154,
+      "params": [
+        {
+          "name": "key",
+          "ts_type": "bytes",
+          "optional": false,
+          "rest": false,
+          "native_type": "const uint8_t*"
+        },
+        {
+          "name": "key_len",
+          "ts_type": "len:0",
+          "optional": false,
+          "rest": false,
+          "native_type": "size_t"
+        },
+        {
+          "name": "in_buf",
+          "ts_type": "bytes",
+          "optional": false,
+          "rest": false,
+          "native_type": "const uint8_t*"
+        },
+        {
+          "name": "in_len",
+          "ts_type": "len:2",
+          "optional": false,
+          "rest": false,
+          "native_type": "size_t"
+        },
+        {
+          "name": "out_buf",
+          "ts_type": "buffer",
+          "optional": false,
+          "rest": false,
+          "native_type": "uint8_t*"
+        },
+        {
+          "name": "out_cap",
+          "ts_type": "len:4",
+          "optional": false,
+          "rest": false,
+          "native_type": "size_t"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int32_t",
+      "prototype": "int32_t coodesk_bf_decode_ecb( const uint8_t* key, size_t key_len, const uint8_t* in_buf, size_t in_len, uint8_t* out_buf, size_t out_cap )"
+    },
+    {
+      "name": "coodesk_map_text_format",
+      "file": "coodesker_spec.c",
+      "line": 186,
+      "params": [
+        {
+          "name": "dt_flags",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "uint32_t"
+        },
+        {
+          "name": "line_limit",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "uint8_t"
+        }
+      ],
+      "returns": "struct:CoodeskTextFormatSpec:uint32_t format_flags,int32_t trimming",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "CoodeskTextFormatSpec",
+      "prototype": "CoodeskTextFormatSpec coodesk_map_text_format(uint32_t dt_flags, uint8_t line_limit)"
+    },
+    {
+      "name": "coodesk_fit_expanded_rect",
+      "file": "coodesker_spec.c",
+      "line": 197,
+      "params": [
+        {
+          "name": "orig",
+          "ts_type": "struct:CoodeskRect:int32_t left,int32_t top,int32_t right,int32_t bottom",
+          "optional": false,
+          "rest": false,
+          "native_type": "CoodeskRect"
+        },
+        {
+          "name": "needed_total_h",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int32_t"
+        },
+        {
+          "name": "content_top",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int32_t"
+        },
+        {
+          "name": "content_bottom",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int32_t"
+        }
+      ],
+      "returns": "struct:CoodeskRect:int32_t left,int32_t top,int32_t right,int32_t bottom",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "CoodeskRect",
+      "prototype": "CoodeskRect coodesk_fit_expanded_rect( CoodeskRect orig, int32_t needed_total_h, int32_t content_top, int32_t content_bottom )"
+    },
+    {
+      "name": "coodesk_dispatch_cli_verb",
+      "file": "coodesker_spec.c",
+      "line": 225,
+      "params": [
+        {
+          "name": "verb",
+          "ts_type": "bytes",
+          "optional": false,
+          "rest": false,
+          "native_type": "const uint8_t*"
+        },
+        {
+          "name": "verb_len",
+          "ts_type": "len:0",
+          "optional": false,
+          "rest": false,
+          "native_type": "size_t"
+        }
+      ],
+      "returns": "struct:CoodeskCliDispatchResult:int32_t action_code,int32_t exit_code,int32_t schedule_mode,int32_t handled_and_exit",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "CoodeskCliDispatchResult",
+      "prototype": "CoodeskCliDispatchResult coodesk_dispatch_cli_verb(const uint8_t* verb, size_t verb_len)"
+    },
+    {
+      "name": "coodesk_native_buffer_size",
+      "file": "coodesker_spec.c",
+      "line": 251,
+      "params": [],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "size_t",
+      "prototype": "size_t coodesk_native_buffer_size(void)"
+    }
+  ],
+  "classes": [],
+  "js_only": [
+    {
+      "name": "coodesk_native_write",
+      "file": "coodesker_spec.c",
+      "line": 255,
+      "reason": "passes a pointer (`const uint8_t*`) with no length parameter after it"
+    },
+    {
+      "name": "coodesk_native_read",
+      "file": "coodesker_spec.c",
+      "line": 262,
+      "reason": "writes to a buffer (`uint8_t*`) whose size is not a parameter"
+    }
+  ],
+  "end_state": "bindings"
+}

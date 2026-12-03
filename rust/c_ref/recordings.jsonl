@@ -1,0 +1,2 @@
+{"fn":"coodesk_bf_decode_ecb","case":"TC-05-desk.cache","len":54400,"head_hex":"7b0a092266656e636522203a200a095b"}
+{"fn":"NativeReadWrite","dll":"Native-x64.dll","size":42888,"ret_w":1,"ret_r":1,"null_ret":1,"byte_match":true}

@@ -1,0 +1,12 @@
+[package]
+name = "coodesk-native-abi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Full Win64 C-ABI cdylib exposing rust_coodesk::ffi (including Native-x64 Read/Write parity)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rust-coodesk = { path = "../.." }
