@@ -61,6 +61,7 @@ const ID_BTN_RULE_UP: usize = 4213;
 const ID_BTN_RULE_DOWN: usize = 4214;
 const ID_BTN_RULE_RESET: usize = 4215;
 const ID_BTN_RULE_IMPORT_LEGACY: usize = 4216;
+const ID_BTN_CLEAR_PINNED: usize = 4217;
 
 // Box theme tab
 const ID_SL_BOX_ALPHA: usize = 4301;
@@ -687,6 +688,30 @@ fn build_ui(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
         ID_BTN_RULE_IMPORT_LEGACY,
         font,
     ));
+    tabs[1].push(make_ctrl(
+        hwnd,
+        w!("STATIC"),
+        "已显式移出到桌面的图标不会再被自动收回盒子：",
+        0,
+        px,
+        360,
+        326,
+        22,
+        0,
+        font,
+    ));
+    tabs[1].push(make_ctrl(
+        hwnd,
+        w!("BUTTON"),
+        "清空留桌白名单 (0项)",
+        BS_PUSHBUTTON as u32,
+        px + 332,
+        356,
+        188,
+        28,
+        ID_BTN_CLEAR_PINNED,
+        font,
+    ));
 
     // Tab 2: Box Theme
     tabs[2].push(make_ctrl(
@@ -1211,6 +1236,11 @@ fn sync_controls_from_cfg(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
     set_check(hwnd, ID_CB_ORG_REALTIME, cfg.organize.realtime_arrange);
 
     refresh_rules_listbox(hwnd, &cfg.categories, sel_rule);
+    set_text(
+        hwnd,
+        ID_BTN_CLEAR_PINNED,
+        &format!("清空留桌白名单 ({}项)", cfg.desktop_pinned_items.len()),
+    );
 
     unsafe {
         let sl = ctrl_hwnd(hwnd, ID_SL_BOX_ALPHA);
@@ -1557,6 +1587,16 @@ unsafe fn handle_settings_msg(
                 ID_BTN_RULE_IMPORT_LEGACY => {
                     let disp = state_rc.borrow().dispatcher.clone();
                     disp.dispatch(AppAction::ImportLegacyRules);
+                    LRESULT(0)
+                }
+                ID_BTN_CLEAR_PINNED => {
+                    let disp = {
+                        let mut st = state_rc.borrow_mut();
+                        st.cfg.clear_desktop_pinned();
+                        st.dispatcher.clone()
+                    };
+                    set_text(hwnd, ID_BTN_CLEAR_PINNED, "清空留桌白名单 (0项)");
+                    disp.dispatch(AppAction::ClearDesktopPinnedWhitelist);
                     LRESULT(0)
                 }
                 ID_BTN_BK_BROWSE => {

@@ -333,9 +333,58 @@ fn perform_install(opts: &InstallOptions) -> Result<PathBuf, String> {
     Ok(target_exe)
 }
 
+fn restore_cabinet_before_uninstall(install_dir: &Path) {
+    let cab_root = default_install_dir().join("Cabinet");
+    let app_exe = install_dir.join(APP_EXE_NAME);
+    if cab_root.is_dir() && app_exe.is_file() {
+        let _ = Command::new(&app_exe)
+            .arg("--restore-cabinet")
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+
+    // Fallback: ensure any remaining user-scope stowed items are returned directly to Desktop.
+    let cab_user = cab_root.join("User");
+    if cab_user.is_dir() {
+        if let Some(desk) = user_desktop_dir() {
+            if let Ok(rd) = fs::read_dir(&cab_user) {
+                for entry in rd.flatten() {
+                    let src = entry.path();
+                    let name = entry.file_name();
+                    let mut dst = desk.join(&name);
+                    if dst.exists() {
+                        let name_str = name.to_string_lossy();
+                        let p = Path::new(name_str.as_ref());
+                        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(&name_str);
+                        let ext = p.extension().and_then(|s| s.to_str());
+                        for idx in 2..10_000 {
+                            let cand = match ext {
+                                Some(e) if !name_str.starts_with('.') => {
+                                    format!("{stem} ({idx}).{e}")
+                                }
+                                _ => format!("{name_str} ({idx})"),
+                            };
+                            let cpath = desk.join(cand);
+                            if !cpath.exists() {
+                                dst = cpath;
+                                break;
+                            }
+                        }
+                    }
+                    let _ = fs::rename(&src, &dst);
+                }
+            }
+        }
+        let _ = fs::remove_dir(&cab_user);
+    }
+    let _ = fs::remove_dir(cab_root.join("Public"));
+    let _ = fs::remove_dir(&cab_root);
+}
+
 fn perform_uninstall(install_dir: &Path, clean_system_entries: bool) -> Result<(), String> {
     if clean_system_entries {
         stop_running_instances();
+        restore_cabinet_before_uninstall(install_dir);
         set_autostart_registry(install_dir, false);
         let sub = HSTRING::from(UNINSTALL_REG_KEY);
         // SAFETY: Removes the HKCU Uninstall entry written by the installer.

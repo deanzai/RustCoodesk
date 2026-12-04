@@ -398,7 +398,7 @@ impl Default for GeneralConfig {
             auto_switch_tab_on_hover: false,
             open_internal_folder_in_mapbox: true,
             double_click_hide_icons: true,
-            hide_desktop_icons: true,
+            hide_desktop_icons: false,
             show_boxes: true,
         }
     }
@@ -580,13 +580,16 @@ pub struct AppConfig {
     pub active_display_profile: String,
     #[serde(default)]
     pub display_layouts: HashMap<String, DisplayLayoutProfile>,
+    /// File names explicitly kept/pinned on the native desktop (never auto-swept into boxes).
+    #[serde(default)]
+    pub desktop_pinned_items: Vec<String>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         let categories = CategoryRule::defaults();
         Self {
-            version: 4,
+            version: 5,
             general: GeneralConfig::default(),
             organize: OrganizeConfig::default(),
             theme: BoxTheme::default(),
@@ -598,6 +601,7 @@ impl Default for AppConfig {
             next_box_seq: 1,
             active_display_profile: String::new(),
             display_layouts: HashMap::new(),
+            desktop_pinned_items: Vec::new(),
         }
     }
 }
@@ -632,9 +636,13 @@ impl AppConfig {
                     }
                     if cfg.version < 4 {
                         // Recover from earlier double-click bug that flipped hide_desktop_icons to false
-                        cfg.general.hide_desktop_icons = true;
                         cfg.general.show_boxes = true;
                         cfg.version = 4;
+                    }
+                    if cfg.version < 5 {
+                        // Per-icon cabinet separation replaces whole-desktop SysListView32 hiding
+                        cfg.general.hide_desktop_icons = false;
+                        cfg.version = 5;
                     }
                     cfg
                 }
@@ -1032,6 +1040,28 @@ impl AppConfig {
         *self = imported;
         self.save()?;
         Ok(())
+    }
+
+    pub fn is_desktop_pinned(&self, name: &str) -> bool {
+        self.desktop_pinned_items
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(name))
+    }
+
+    pub fn add_desktop_pinned(&mut self, name: &str) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && !self.is_desktop_pinned(trimmed) {
+            self.desktop_pinned_items.push(trimmed.to_string());
+        }
+    }
+
+    pub fn remove_desktop_pinned(&mut self, name: &str) {
+        self.desktop_pinned_items
+            .retain(|n| !n.eq_ignore_ascii_case(name));
+    }
+
+    pub fn clear_desktop_pinned(&mut self) {
+        self.desktop_pinned_items.clear();
     }
 }
 

@@ -18,23 +18,25 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Graphics::GdiPlus::{
     CombineModeReplace, GdipCreateBitmapFromScan0, GdipCreateFromHDC, GdipCreatePen1,
     GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteFont, GdipDeleteGraphics, GdipDeletePen,
-    GdipDeleteStringFormat, GdipDisposeImage, GdipDrawImageRectI, GdipDrawRectangle,
+    GdipDeleteStringFormat, GdipDisposeImage, GdipDrawImageRectI, GdipDrawLine, GdipDrawRectangle,
     GdipFillRectangle, GdipSetClipRect, GdipSetSmoothingMode, GdipSetTextRenderingHint, GpBitmap,
     GpBrush, GpFont, GpGraphics, GpImage, GpPen, GpSolidFill, GpStringFormat, RectF,
     SmoothingModeHighQuality, Status, TextRenderingHintAntiAliasGridFit, UnitPixel,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsWindow, IsWindowVisible, MoveWindow,
     RegisterClassExW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
     ES_AUTOHSCROLL, GWLP_USERDATA, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLOREDIT, WM_DESTROY, WM_EXITSIZEMOVE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    SC_KEYMENU, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_APP,
+    WM_CHAR, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_EXITSIZEMOVE, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST,
+    WM_PAINT, WM_SETFONT, WM_SYSCOMMAND, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::config::QuickBoxConfig;
@@ -49,8 +51,26 @@ use crate::ui::gdi::{
 };
 
 const ID_SEARCH_EDIT: usize = 3001;
+const ID_EDIT_SUBCLASS: usize = 1;
 const EN_CHANGE_NOTIFY: u32 = 0x0300;
 const HEADER_H: i32 = 54;
+const WM_APP_QUICK_ESC: u32 = WM_APP + 101;
+const WM_APP_QUICK_RETURN: u32 = WM_APP + 102;
+
+#[inline]
+fn close_button_rect(w: i32) -> RECT {
+    RECT {
+        left: w - 38,
+        top: 13,
+        right: w - 12,
+        bottom: 41,
+    }
+}
+
+#[inline]
+fn pt_in_rect(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
 
 pub struct QuickBoxWindow {
     hwnd: HWND,
@@ -75,6 +95,7 @@ struct QuickBoxState {
     item_rects: Vec<RECT>,
     selected_idx: usize,
     hovered_idx: Option<usize>,
+    close_hovered: bool,
     scroll_y: i32,
     content_height: i32,
     query: String,
@@ -171,6 +192,7 @@ impl QuickBoxWindow {
             item_rects: Vec::new(),
             selected_idx: 0,
             hovered_idx: None,
+            close_hovered: false,
             scroll_y: 0,
             content_height: 0,
             query: String::new(),
@@ -224,7 +246,7 @@ impl QuickBoxWindow {
                     | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
                 20,
                 16,
-                (cfg.width - 80).max(160),
+                (cfg.width - 108).max(140),
                 24,
                 hwnd,
                 windows::Win32::UI::WindowsAndMessaging::HMENU(ID_SEARCH_EDIT as *mut _),
@@ -238,6 +260,12 @@ impl QuickBoxWindow {
                 HFONT(GetStockObject(DEFAULT_GUI_FONT).0)
             };
             let _ = SendMessageW(edit, WM_SETFONT, WPARAM(use_f.0 as usize), LPARAM(1));
+            let _ = SetWindowSubclass(
+                edit,
+                Some(edit_subclass_proc),
+                ID_EDIT_SUBCLASS,
+                hwnd.0 as usize,
+            );
             state.borrow_mut().edit_hwnd = edit;
         }
 
@@ -294,6 +322,7 @@ impl QuickBoxWindow {
             let h = st.config.height;
             st.config.x = wa.left + (wa.width() - w) / 2;
             st.config.y = wa.top + (wa.height() - h) / 2;
+            st.close_hovered = false;
             (w, h, st.config.topmost, st.edit_hwnd)
         };
         let (x, y) = {
@@ -438,6 +467,92 @@ unsafe extern "system" fn quick_wndproc(
     }
 }
 
+/// Subclass procedure for the search `EDIT` child so ESC closes the QuickBox,
+/// Enter opens the selected item, and Up/Down navigates without system beeps.
+unsafe extern "system" fn edit_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid_subclass: usize,
+    ref_data: usize,
+) -> LRESULT {
+    // SAFETY: `ref_data` holds the parent QuickBox HWND passed to `SetWindowSubclass`.
+    unsafe {
+        match msg {
+            WM_KEYDOWN => {
+                let vk = wparam.0 as u16;
+                let parent = HWND(ref_data as *mut _);
+                if vk == VK_ESCAPE.0 {
+                    let _ = SendMessageW(parent, WM_APP_QUICK_ESC, WPARAM(0), LPARAM(0));
+                    return LRESULT(0);
+                }
+                if vk == VK_RETURN.0 {
+                    let _ = SendMessageW(parent, WM_APP_QUICK_RETURN, WPARAM(0), LPARAM(0));
+                    return LRESULT(0);
+                }
+                if vk == VK_UP.0 || vk == VK_DOWN.0 {
+                    let _ = SendMessageW(parent, WM_KEYDOWN, wparam, lparam);
+                    return LRESULT(0);
+                }
+            }
+            WM_CHAR => {
+                if wparam.0 == 0x1B || wparam.0 == 0x0D {
+                    return LRESULT(0);
+                }
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, Some(edit_subclass_proc), uid_subclass);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
+fn open_selected_and_hide(state_rc: &Rc<RefCell<QuickBoxState>>) {
+    let act = {
+        let st = state_rc.borrow();
+        st.filtered_items.get(st.selected_idx).map(|item| {
+            (
+                st.dispatcher.clone(),
+                AppAction::OpenItem {
+                    box_id: None,
+                    path: item.path.clone(),
+                    is_dir: item.is_dir,
+                },
+            )
+        })
+    };
+    if let Some((disp, a)) = act {
+        disp.dispatch(a);
+        disp.dispatch(AppAction::HideQuickBox);
+    }
+}
+
+fn move_selection(hwnd: HWND, state_rc: &Rc<RefCell<QuickBoxState>>, delta: isize) {
+    let changed = {
+        let mut st = state_rc.borrow_mut();
+        if st.filtered_items.is_empty() {
+            false
+        } else {
+            let len = st.filtered_items.len() as isize;
+            let next = (st.selected_idx as isize + delta).clamp(0, len - 1) as usize;
+            if next != st.selected_idx {
+                st.selected_idx = next;
+                true
+            } else {
+                false
+            }
+        }
+    };
+    if changed {
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+}
+
 unsafe fn handle_quick_msg(
     hwnd: HWND,
     msg: u32,
@@ -468,6 +583,42 @@ unsafe fn handle_quick_msg(
             }
             LRESULT(0)
         }
+        WM_SYSCOMMAND => {
+            if (wparam.0 & 0xFFF0) == SC_KEYMENU as usize {
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_APP_QUICK_ESC => {
+            let disp = state_rc.borrow().dispatcher.clone();
+            disp.dispatch(AppAction::HideQuickBox);
+            LRESULT(0)
+        }
+        WM_APP_QUICK_RETURN => {
+            open_selected_and_hide(state_rc);
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            if vk == VK_ESCAPE.0 {
+                let disp = state_rc.borrow().dispatcher.clone();
+                disp.dispatch(AppAction::HideQuickBox);
+                return LRESULT(0);
+            }
+            if vk == VK_RETURN.0 {
+                open_selected_and_hide(state_rc);
+                return LRESULT(0);
+            }
+            if vk == VK_UP.0 {
+                move_selection(hwnd, state_rc, -1);
+                return LRESULT(0);
+            }
+            if vk == VK_DOWN.0 {
+                move_selection(hwnd, state_rc, 1);
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_NCHITTEST => {
             let sx = (lparam.0 & 0xFFFF) as i16 as i32;
             let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -475,7 +626,8 @@ unsafe fn handle_quick_msg(
             unsafe {
                 let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
             }
-            if pt.y < HEADER_H && pt.x > (state_rc.borrow().config.width - 64) {
+            let w = state_rc.borrow().config.width;
+            if pt.y < HEADER_H && pt.x >= (w - 74) && pt.x < (w - 42) {
                 return LRESULT(HTCAPTION as isize);
             }
             LRESULT(HTCLIENT as isize)
@@ -520,6 +672,7 @@ unsafe fn handle_quick_msg(
                 let _ = GetClientRect(hwnd, &mut rc);
             }
             let content_bottom = (rc.bottom - 8).max(HEADER_H + 1);
+            let close_hov = pt_in_rect(&close_button_rect(rc.right), x, y);
             let changed = {
                 let mut st = state_rc.borrow_mut();
                 let vy = y + st.scroll_y;
@@ -530,12 +683,12 @@ unsafe fn handle_quick_msg(
                 } else {
                     None
                 };
-                if hov != st.hovered_idx {
+                let hov_changed = hov != st.hovered_idx || close_hov != st.close_hovered;
+                if hov_changed {
                     st.hovered_idx = hov;
-                    true
-                } else {
-                    false
+                    st.close_hovered = close_hov;
                 }
+                hov_changed
             };
             if changed {
                 unsafe {
@@ -550,6 +703,11 @@ unsafe fn handle_quick_msg(
             let mut rc = RECT::default();
             unsafe {
                 let _ = GetClientRect(hwnd, &mut rc);
+            }
+            if pt_in_rect(&close_button_rect(rc.right), x, y) {
+                let disp = state_rc.borrow().dispatcher.clone();
+                disp.dispatch(AppAction::HideQuickBox);
+                return LRESULT(0);
             }
             let content_bottom = (rc.bottom - 8).max(HEADER_H + 1);
             let mut launch = None;
@@ -665,24 +823,56 @@ fn paint_quick_box(hwnd: HWND, state_rc: &Rc<RefCell<QuickBoxState>>) {
         if GdipCreateFromHDC(mem_dc, &mut g) == Status(0) && !g.is_null() {
             let _ = GdipSetSmoothingMode(g, SmoothingModeHighQuality);
             // Search box background
+            let search_w = (w - 92).max(160) as f32;
             let mut sb_brush: *mut GpSolidFill = std::ptr::null_mut();
             if GdipCreateSolidFill(0xFF1E_232B, &mut sb_brush) == Status(0) && !sb_brush.is_null() {
-                let _ = GdipFillRectangle(
-                    g,
-                    sb_brush as *mut GpBrush,
-                    12.0,
-                    10.0,
-                    (w - 64) as f32,
-                    34.0,
-                );
+                let _ = GdipFillRectangle(g, sb_brush as *mut GpBrush, 12.0, 10.0, search_w, 34.0);
                 let _ = GdipDeleteBrush(sb_brush as *mut GpBrush);
             }
             let mut border_pen: *mut GpPen = std::ptr::null_mut();
             if GdipCreatePen1(0x885A_7194, 1.0, UnitPixel, &mut border_pen) == Status(0)
                 && !border_pen.is_null()
             {
-                let _ = GdipDrawRectangle(g, border_pen, 12.0, 10.0, (w - 64) as f32, 34.0);
+                let _ = GdipDrawRectangle(g, border_pen, 12.0, 10.0, search_w, 34.0);
                 let _ = GdipDeletePen(border_pen);
+            }
+
+            // Top-right close button (×)
+            let close_rc = close_button_rect(w);
+            let close_hov = state_rc.borrow().close_hovered;
+            let close_bg = if close_hov {
+                0xDC_D9_41_3B
+            } else {
+                0x38_64_74_8B
+            };
+            let mut close_brush: *mut GpSolidFill = std::ptr::null_mut();
+            if GdipCreateSolidFill(close_bg, &mut close_brush) == Status(0)
+                && !close_brush.is_null()
+            {
+                gdiplus_fill_round_rect_with_brush(
+                    g,
+                    6.0,
+                    close_rc.left as f32,
+                    close_rc.top as f32,
+                    (close_rc.right - close_rc.left) as f32,
+                    (close_rc.bottom - close_rc.top) as f32,
+                    close_brush,
+                );
+                let _ = GdipDeleteBrush(close_brush as *mut GpBrush);
+            }
+            let mut x_pen: *mut GpPen = std::ptr::null_mut();
+            let x_col = if close_hov {
+                0xFF_FF_FF_FF
+            } else {
+                0xE0_E2_E8_F0
+            };
+            if GdipCreatePen1(x_col, 1.6, UnitPixel, &mut x_pen) == Status(0) && !x_pen.is_null() {
+                let cx = (close_rc.left + close_rc.right) as f32 * 0.5;
+                let cy = (close_rc.top + close_rc.bottom) as f32 * 0.5;
+                let r = 4.8;
+                let _ = GdipDrawLine(g, x_pen, cx - r, cy - r, cx + r, cy + r);
+                let _ = GdipDrawLine(g, x_pen, cx + r, cy - r, cx - r, cy + r);
+                let _ = GdipDeletePen(x_pen);
             }
             let _ = GdipDeleteGraphics(g);
         }
@@ -730,9 +920,9 @@ fn paint_quick_box(hwnd: HWND, state_rc: &Rc<RefCell<QuickBoxState>>) {
         };
         SetTextColor(mem_dc, COLORREF(0x00AA_B4C4));
         let drag_rc = RECT {
-            left: w - 48,
+            left: w - 74,
             top: 10,
-            right: w - 8,
+            right: w - 44,
             bottom: 44,
         };
         let mut drag_txt: Vec<u16> = "⠿".encode_utf16().collect();

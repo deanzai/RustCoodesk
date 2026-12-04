@@ -38,7 +38,8 @@ fn main() {
             if !legacy_rules.is_empty() {
                 cfg.categories = legacy_rules;
             }
-            cfg.general.hide_desktop_icons = true;
+            cfg.general.hide_desktop_icons = false;
+            cfg.general.show_boxes = true;
             match cfg.apply_layout(&path) {
                 Ok(()) => {
                     skip_startup_organize = true;

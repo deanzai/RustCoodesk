@@ -19,21 +19,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, TranslateMessage,
     WindowFromPoint, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_SWITCHEND, MSG, SW_HIDE, SW_SHOW,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
 };
 
 use crate::config::{AppConfig, BoxSource, DeskBox};
+use crate::desktop::cabinet::{
+    ensure_items_in_cabinet, restore_cabinet_items_to_desktop, scan_desktop_and_cabinet,
+    stow_dropped_path_to_cabinet, CabinetLayout, CabinetScope,
+};
 use crate::desktop::host::{
-    apply_desktop_z_order, clamp_box_to_work_area, current_display_environment,
-    is_desktop_surface_hwnd, primary_work_area, set_native_desktop_icons_visible,
-    sync_desktop_boxes_z_order,
+    clamp_box_to_work_area, current_display_environment, is_desktop_surface_hwnd,
+    primary_work_area, set_native_desktop_icons_visible, sync_desktop_boxes_z_order,
 };
 use crate::desktop::shell::{
-    browse_for_folder, create_new_folder, delete_to_recycle_bin, enumerate_desktop_items,
-    enumerate_folder_items, move_items_to_dir, open_file_dialog, open_in_explorer, open_item,
-    open_item_as_admin, open_properties, public_desktop_dir, rename_item, save_file_dialog,
-    user_desktop_dir, IconBitmap, IconCache,
+    browse_for_folder, create_new_folder, delete_to_recycle_bin, enumerate_folder_items,
+    move_items_to_dir, open_file_dialog, open_in_explorer, open_item, open_item_as_admin,
+    open_properties, public_desktop_dir, rename_item, save_file_dialog, user_desktop_dir,
+    IconBitmap, IconCache,
 };
 use crate::desktop::watcher::{
     import_legacy_coodesker_rules, set_auto_start, FolderWatcherPool, WM_APP_DOUBLE_ALT,
@@ -143,18 +146,26 @@ pub fn run_app_ex(skip_startup_organize: bool) {
         settings_win: None,
         icon_cache: IconCache::new(),
         watcher: FolderWatcherPool::new(controller_hwnd),
+        cabinet_layout: CabinetLayout::live(),
+        uac_declined_names: HashSet::new(),
         desktop_items: Vec::new(),
         peek_topmost: false,
         hide_retry_count: 0,
+        netscreen_hidden: false,
         restore_native_icons_on_unhide: false,
         display_change_pending: false,
     };
 
-    state.apply_hide_desktop_icons();
+    state.cfg.general.hide_desktop_icons = false;
+    let _ = set_native_desktop_icons_visible(true);
     state.quick_box = QuickBoxWindow::create(state.cfg.quick_box.clone(), state.dispatcher.clone());
-    if state.cfg.organize.auto_arrange_on_startup && !skip_startup_organize {
-        state.organize_desktop();
+    if !state.cfg.general.show_boxes {
+        let _ = restore_cabinet_items_to_desktop(state.hwnd, &state.cabinet_layout, None, true);
+        state.reload_all_views();
+    } else if state.cfg.organize.auto_arrange_on_startup && !skip_startup_organize {
+        state.organize_desktop_inner(false);
     } else {
+        state.sync_assigned_items_into_cabinet(false);
         state.reload_all_views();
     }
     state.sync_watchers();
@@ -218,9 +229,12 @@ struct AppRuntime {
     settings_win: Option<SettingsWindow>,
     icon_cache: IconCache,
     watcher: FolderWatcherPool,
+    cabinet_layout: CabinetLayout,
+    uac_declined_names: HashSet<String>,
     desktop_items: Vec<DesktopItem>,
     peek_topmost: bool,
     hide_retry_count: u8,
+    netscreen_hidden: bool,
     restore_native_icons_on_unhide: bool,
     display_change_pending: bool,
 }
@@ -233,12 +247,13 @@ impl AppRuntime {
     }
 
     fn sync_boxes_z_order(&self) {
+        let visible = self.cfg.general.show_boxes && !self.netscreen_hidden;
         let hwnds: Vec<HWND> = self.box_windows.values().map(|w| w.hwnd()).collect();
-        sync_desktop_boxes_z_order(&hwnds, self.cfg.general.show_boxes, self.peek_topmost);
+        sync_desktop_boxes_z_order(&hwnds, visible, self.peek_topmost);
     }
 
     fn apply_hide_desktop_icons(&mut self) {
-        let want_visible = !self.cfg.general.hide_desktop_icons;
+        let want_visible = !self.cfg.general.hide_desktop_icons && !self.netscreen_hidden;
         let ok = set_native_desktop_icons_visible(want_visible);
         if !ok && !want_visible && self.hide_retry_count < 8 {
             unsafe {
@@ -252,13 +267,109 @@ impl AppRuntime {
         }
     }
 
+    /// Moves organizer items that are currently on desktop (and not pinned) into Cabinet,
+    /// stripping items whose elevation/move was declined so desktop and box never duplicate.
+    fn sync_assigned_items_into_cabinet(&mut self, interactive_uac: bool) {
+        if !self.cfg.general.show_boxes {
+            return;
+        }
+        if interactive_uac {
+            self.uac_declined_names.clear();
+        }
+        let snap = scan_desktop_and_cabinet(&self.cabinet_layout);
+        let public_names: HashSet<String> = snap
+            .on_desktop
+            .iter()
+            .filter(|(_, scope)| *scope == CabinetScope::Public)
+            .map(|(it, _)| it.name.to_ascii_lowercase())
+            .collect();
+
+        let mut candidates: Vec<String> = Vec::new();
+        for b in &self.cfg.boxes {
+            for tab in &b.tabs {
+                if let BoxSource::Organizer { ref items, .. } = tab.source {
+                    for name in items {
+                        let key = name.to_ascii_lowercase();
+                        if !self.cfg.is_desktop_pinned(name)
+                            && (interactive_uac || !self.uac_declined_names.contains(&key))
+                        {
+                            candidates.push(name.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let stowed = ensure_items_in_cabinet(self.hwnd, &self.cabinet_layout, &candidates, true);
+        let pinned_set: HashSet<String> = self
+            .cfg
+            .desktop_pinned_items
+            .iter()
+            .map(|n| n.to_ascii_lowercase())
+            .collect();
+        let mut changed = false;
+        for b in &mut self.cfg.boxes {
+            for tab in &mut b.tabs {
+                if let BoxSource::Organizer { ref mut items, .. } = tab.source {
+                    let before = items.len();
+                    items.retain(|n| {
+                        let key = n.to_ascii_lowercase();
+                        let keep = stowed.contains(&key) && !pinned_set.contains(&key);
+                        if !keep && public_names.contains(&key) {
+                            self.uac_declined_names.insert(key);
+                        }
+                        keep
+                    });
+                    if items.len() != before {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            let _ = self.cfg.save();
+        }
+    }
+
+    fn apply_show_boxes_state(&mut self, next_show: bool) {
+        self.cfg.general.show_boxes = next_show;
+        self.cfg.general.hide_desktop_icons = false;
+        self.netscreen_hidden = false;
+        self.peek_topmost = false;
+        self.restore_native_icons_on_unhide = false;
+
+        if next_show {
+            self.sync_assigned_items_into_cabinet(true);
+            self.reload_all_views();
+            for win in self.box_windows.values() {
+                win.set_peek_topmost(false);
+                win.set_visible(true);
+            }
+            self.sync_boxes_z_order();
+        } else {
+            for win in self.box_windows.values() {
+                win.set_visible(false);
+            }
+            let _ = restore_cabinet_items_to_desktop(self.hwnd, &self.cabinet_layout, None, true);
+            self.reload_all_views();
+        }
+        let _ = set_native_desktop_icons_visible(true);
+        let _ = self.cfg.save();
+    }
+
     fn finish_layout_restore(&mut self) {
-        self.cfg.general.hide_desktop_icons = true;
+        self.cfg.general.hide_desktop_icons = false;
+        self.netscreen_hidden = false;
         let env = current_display_environment();
         self.cfg.reset_display_layouts(&env);
+        let _ = set_native_desktop_icons_visible(true);
+        if self.cfg.general.show_boxes {
+            self.sync_assigned_items_into_cabinet(true);
+        } else {
+            let _ = restore_cabinet_items_to_desktop(self.hwnd, &self.cabinet_layout, None, true);
+        }
         let _ = self.cfg.save();
         self.hide_retry_count = 0;
-        self.apply_hide_desktop_icons();
         self.box_windows.clear();
         self.sync_watchers();
         self.reload_all_views();
@@ -444,6 +555,27 @@ impl AppRuntime {
                 }
             }
             AppAction::DisbandBox { box_id } => {
+                let mut disbanded_names = Vec::new();
+                if let Some(b) = self.cfg.boxes.iter().find(|b| b.id == box_id) {
+                    for tab in &b.tabs {
+                        if let BoxSource::Organizer { ref items, .. } = tab.source {
+                            disbanded_names.extend(items.clone());
+                        }
+                    }
+                }
+                if !disbanded_names.is_empty() {
+                    let restored = restore_cabinet_items_to_desktop(
+                        self.hwnd,
+                        &self.cabinet_layout,
+                        Some(&disbanded_names),
+                        true,
+                    );
+                    for name in disbanded_names {
+                        if restored.contains(&name.to_ascii_lowercase()) {
+                            self.cfg.add_desktop_pinned(&name);
+                        }
+                    }
+                }
                 self.cfg.boxes.retain(|b| b.id != box_id);
                 self.box_windows.remove(&box_id);
                 self.save_with_display_snapshot();
@@ -574,22 +706,72 @@ impl AppRuntime {
                 item_names,
                 target_box_id,
             } => {
-                for name in &item_names {
-                    self.remove_item_from_all_organizer_boxes(name);
-                }
-                if let Some(dst) = self.cfg.boxes.iter_mut().find(|b| b.id == target_box_id) {
-                    if let Some(tab) = dst.active_tab_mut() {
-                        if let BoxSource::Organizer { ref mut items, .. } = tab.source {
-                            for name in item_names {
-                                if !items.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
-                                    items.push(name);
+                let is_target_map = self
+                    .cfg
+                    .boxes
+                    .iter()
+                    .find(|b| b.id == target_box_id)
+                    .and_then(|b| b.active_tab_ref())
+                    .is_some_and(|t| matches!(t.source, BoxSource::MapFolder { .. }));
+
+                if is_target_map {
+                    if let Some(dest) = self.resolve_box_dir(&target_box_id) {
+                        let snap = scan_desktop_and_cabinet(&self.cabinet_layout);
+                        let src_paths: Vec<PathBuf> = item_names
+                            .iter()
+                            .filter_map(|n| {
+                                snap.merged_by_name
+                                    .get(&n.to_ascii_lowercase())
+                                    .map(|it| it.path.clone())
+                            })
+                            .collect();
+                        let _ = move_items_to_dir(&src_paths, &dest);
+                        for n in &item_names {
+                            self.remove_item_from_all_organizer_boxes(n);
+                        }
+                        let _ = self.cfg.save();
+                        self.reload_all_views();
+                    }
+                } else {
+                    for name in &item_names {
+                        self.cfg.remove_desktop_pinned(name);
+                    }
+                    let stowed =
+                        ensure_items_in_cabinet(self.hwnd, &self.cabinet_layout, &item_names, true);
+                    let moved_names: Vec<String> = item_names
+                        .into_iter()
+                        .filter(|n| stowed.contains(&n.to_ascii_lowercase()))
+                        .collect();
+                    for name in &moved_names {
+                        self.remove_item_from_all_organizer_boxes(name);
+                    }
+                    if let Some(dst) = self.cfg.boxes.iter_mut().find(|b| b.id == target_box_id) {
+                        if let Some(tab) = dst.active_tab_mut() {
+                            if let BoxSource::Organizer { ref mut items, .. } = tab.source {
+                                for name in moved_names {
+                                    if !items.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                                        items.push(name);
+                                    }
                                 }
                             }
                         }
                     }
+                    let _ = self.cfg.save();
+                    self.reload_all_views();
                 }
+            }
+            AppAction::MoveItemsToDesktop {
+                box_id: _,
+                item_names,
+            } => {
+                self.move_items_out_to_desktop(&item_names);
+            }
+            AppAction::ClearDesktopPinnedWhitelist => {
+                self.cfg.clear_desktop_pinned();
                 let _ = self.cfg.save();
-                self.reload_all_views();
+                if let Some(ref sw) = self.settings_win {
+                    sw.refresh(&self.cfg, 1);
+                }
             }
             AppAction::NewFolderInBox { box_id } => {
                 if let Some(dir) = self.resolve_box_dir(&box_id) {
@@ -602,30 +784,12 @@ impl AppRuntime {
                 }
             }
             AppAction::ToggleShowBoxes => {
-                self.cfg.general.show_boxes = !self.cfg.general.show_boxes;
-                let vis = self.cfg.general.show_boxes;
-                for win in self.box_windows.values() {
-                    win.set_visible(vis);
-                    if vis {
-                        apply_desktop_z_order(win.hwnd(), self.peek_topmost);
-                    }
-                }
-                if vis {
-                    if self.restore_native_icons_on_unhide {
-                        self.restore_native_icons_on_unhide = false;
-                        let _ = set_native_desktop_icons_visible(true);
-                    } else {
-                        self.apply_hide_desktop_icons();
-                    }
-                }
-                let _ = self.cfg.save();
+                let (next_show, _) = compute_show_boxes_toggle(self.cfg.general.show_boxes);
+                self.apply_show_boxes_state(next_show);
             }
             AppAction::ToggleNativeDesktopIcons => {
-                self.cfg.general.hide_desktop_icons = !self.cfg.general.hide_desktop_icons;
-                self.restore_native_icons_on_unhide = false;
-                self.hide_retry_count = 0;
-                self.apply_hide_desktop_icons();
-                let _ = self.cfg.save();
+                let next_show = !self.cfg.general.show_boxes;
+                self.apply_show_boxes_state(next_show);
             }
             AppAction::ToggleQuickBox => {
                 if self.cfg.quick_box.enabled {
@@ -656,26 +820,19 @@ impl AppRuntime {
             AppAction::ApplyConfig(new_cfg) => {
                 let boot_changed = self.cfg.general.auto_start != new_cfg.general.auto_start;
                 let boxes_vis_changed = self.cfg.general.show_boxes != new_cfg.general.show_boxes;
-                let hide_icons_changed =
-                    self.cfg.general.hide_desktop_icons != new_cfg.general.hide_desktop_icons;
                 let rules_changed = self.cfg.categories != new_cfg.categories;
                 self.cfg = *new_cfg;
+                if boxes_vis_changed {
+                    let target_show = self.cfg.general.show_boxes;
+                    self.apply_show_boxes_state(target_show);
+                }
                 if boot_changed {
                     let _ = set_auto_start(self.cfg.general.auto_start);
                 }
-                if boxes_vis_changed {
-                    for win in self.box_windows.values() {
-                        win.set_visible(self.cfg.general.show_boxes);
-                    }
-                }
-                if hide_icons_changed {
-                    self.hide_retry_count = 0;
-                    self.apply_hide_desktop_icons();
-                }
                 let _ = self.cfg.save();
-                if rules_changed {
+                if rules_changed && self.cfg.general.show_boxes {
                     self.organize_desktop();
-                } else {
+                } else if !boxes_vis_changed {
                     self.reload_all_views();
                 }
             }
@@ -717,6 +874,18 @@ impl AppRuntime {
                     &[("桌面备份文件 (*.rcbackup;*.json)", "*.rcbackup;*.json")],
                 ) {
                     if self.cfg.import_from_file(&src).is_ok() {
+                        self.cfg.general.hide_desktop_icons = false;
+                        self.netscreen_hidden = false;
+                        if self.cfg.general.show_boxes {
+                            self.sync_assigned_items_into_cabinet(true);
+                        } else {
+                            let _ = restore_cabinet_items_to_desktop(
+                                self.hwnd,
+                                &self.cabinet_layout,
+                                None,
+                                true,
+                            );
+                        }
                         self.box_windows.clear();
                         self.sync_watchers();
                         self.reload_all_views();
@@ -789,6 +958,8 @@ impl AppRuntime {
             }
             AppAction::ExitApp => {
                 let _ = self.cfg.save();
+                let _ =
+                    restore_cabinet_items_to_desktop(self.hwnd, &self.cabinet_layout, None, true);
                 let _ = set_native_desktop_icons_visible(true);
                 unsafe { PostQuitMessage(0) };
             }
@@ -830,24 +1001,18 @@ impl AppRuntime {
                 self.reload_all_views();
             }
             BoxSource::Organizer { .. } => {
-                let Some(desk_dir) = user_desktop_dir() else {
+                if !self.cfg.general.show_boxes {
                     return;
-                };
+                }
                 let mut added_names = Vec::new();
                 for f in files {
-                    let is_already_on_desktop = f
-                        .parent()
-                        .map(|p| p == desk_dir || public_desktop_dir().as_deref() == Some(p))
-                        .unwrap_or(false);
-                    if is_already_on_desktop {
-                        if let Some(name) = f.file_name().and_then(|s| s.to_str()) {
-                            added_names.push(name.to_string());
-                        }
-                    } else if move_items_to_dir(std::slice::from_ref(f), &desk_dir).unwrap_or(0) > 0
+                    if let Some(name) = f.file_name().and_then(|s| s.to_str()) {
+                        self.cfg.remove_desktop_pinned(name);
+                    }
+                    if let Some(stowed_name) =
+                        stow_dropped_path_to_cabinet(self.hwnd, &self.cabinet_layout, f, true)
                     {
-                        if let Some(name) = f.file_name().and_then(|s| s.to_str()) {
-                            added_names.push(name.to_string());
-                        }
+                        added_names.push(stowed_name);
                     }
                 }
                 for name in &added_names {
@@ -895,6 +1060,13 @@ impl AppRuntime {
                 if let Some(path) = paths.first() {
                     open_in_explorer(self.hwnd, path);
                 }
+            }
+            ItemMenuCmd::MoveOutToDesktop => {
+                let names: Vec<String> = paths
+                    .iter()
+                    .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(String::from))
+                    .collect();
+                self.move_items_out_to_desktop(&names);
             }
             ItemMenuCmd::Properties => {
                 if let Some(path) = paths.first() {
@@ -967,23 +1139,58 @@ impl AppRuntime {
         }
     }
 
-    /// Assigns desktop items to organizer boxes according to configured `CategoryRule`s,
-    /// preserving manual box placements where possible.
-    fn organize_desktop(&mut self) {
-        self.desktop_items = enumerate_desktop_items(true);
-        let existing_names: HashSet<String> = self
-            .desktop_items
-            .iter()
-            .map(|it| it.name.to_ascii_lowercase())
-            .collect();
+    fn move_items_out_to_desktop(&mut self, item_names: &[String]) {
+        if item_names.is_empty() {
+            return;
+        }
+        let restored = restore_cabinet_items_to_desktop(
+            self.hwnd,
+            &self.cabinet_layout,
+            Some(item_names),
+            true,
+        );
+        let snap = scan_desktop_and_cabinet(&self.cabinet_layout);
+        for name in item_names {
+            let key = name.to_ascii_lowercase();
+            let in_cabinet_still = snap
+                .in_cabinet
+                .iter()
+                .any(|(it, _)| it.name.eq_ignore_ascii_case(name));
+            if restored.contains(&key) || !in_cabinet_still {
+                self.remove_item_from_all_organizer_boxes(name);
+                self.cfg.add_desktop_pinned(name);
+            }
+        }
+        let _ = self.cfg.save();
+        self.reload_all_views();
+    }
 
-        // Remove stale entries and track already assigned items
+    /// Assigns desktop items to organizer boxes according to configured `CategoryRule`s,
+    /// moving organized items into the hidden Cabinet so unboxed items remain on the native desktop.
+    fn organize_desktop(&mut self) {
+        self.organize_desktop_inner(true);
+    }
+
+    fn organize_desktop_inner(&mut self, interactive_uac: bool) {
+        if !self.cfg.general.show_boxes {
+            self.cfg.general.show_boxes = true;
+            self.cfg.general.hide_desktop_icons = false;
+            self.netscreen_hidden = false;
+        }
+        if interactive_uac {
+            self.uac_declined_names.clear();
+        }
+        self.sync_assigned_items_into_cabinet(interactive_uac);
+
+        let snap = scan_desktop_and_cabinet(&self.cabinet_layout);
+        self.desktop_items = snap.merged_by_name.values().cloned().collect();
+
+        // Track already-stowed items so we never double-assign
         let mut assigned: HashSet<String> = HashSet::new();
-        for b in &mut self.cfg.boxes {
-            for tab in &mut b.tabs {
-                if let BoxSource::Organizer { ref mut items, .. } = tab.source {
-                    items.retain(|n| existing_names.contains(&n.to_ascii_lowercase()));
-                    for n in items.iter() {
+        for b in &self.cfg.boxes {
+            for tab in &b.tabs {
+                if let BoxSource::Organizer { ref items, .. } = tab.source {
+                    for n in items {
                         assigned.insert(n.to_ascii_lowercase());
                     }
                 }
@@ -1004,9 +1211,17 @@ impl AppRuntime {
             }
         }
 
-        for item in &self.desktop_items {
+        let mut planned: Vec<(usize, usize, String, CabinetScope)> = Vec::new();
+        let mut to_stow: Vec<String> = Vec::new();
+        for (item, scope) in &snap.on_desktop {
             let key = item.name.to_ascii_lowercase();
-            if assigned.contains(&key) {
+            if assigned.contains(&key) || self.cfg.is_desktop_pinned(&item.name) {
+                continue;
+            }
+            if *scope == CabinetScope::Public
+                && !interactive_uac
+                && self.uac_declined_names.contains(&key)
+            {
                 continue;
             }
             if let Some(rule) = classify_item(
@@ -1015,22 +1230,39 @@ impl AppRuntime {
                 self.cfg.organize.organize_hidden_files,
             ) {
                 if let Some(&(bi, ti)) = tag_targets.get(&rule.tag) {
+                    to_stow.push(item.name.clone());
+                    planned.push((bi, ti, item.name.clone(), *scope));
+                    assigned.insert(key);
+                }
+            }
+        }
+
+        if !to_stow.is_empty() {
+            let stowed = ensure_items_in_cabinet(self.hwnd, &self.cabinet_layout, &to_stow, true);
+            for (bi, ti, name, scope) in planned {
+                let key = name.to_ascii_lowercase();
+                if stowed.contains(&key) {
                     if let BoxSource::Organizer { ref mut items, .. } =
                         self.cfg.boxes[bi].tabs[ti].source
                     {
-                        items.push(item.name.clone());
-                        assigned.insert(key);
+                        if !items.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                            items.push(name);
+                        }
                     }
+                } else if scope == CabinetScope::Public {
+                    self.uac_declined_names.insert(key);
                 }
             }
         }
 
         let _ = self.cfg.save();
         self.reload_all_views();
+        self.sync_boxes_z_order();
     }
 
     fn reload_all_views(&mut self) {
-        self.desktop_items = enumerate_desktop_items(true);
+        let snap = scan_desktop_and_cabinet(&self.cabinet_layout);
+        self.desktop_items = snap.merged_by_name.values().cloned().collect();
 
         // Remove windows for deleted boxes
         let active_ids: HashSet<String> = self.cfg.boxes.iter().map(|b| b.id.clone()).collect();
@@ -1054,10 +1286,10 @@ impl AppRuntime {
             })
             .collect();
 
-        let desktop_map: HashMap<String, DesktopItem> = self
-            .desktop_items
+        let cabinet_map: HashMap<String, DesktopItem> = snap
+            .in_cabinet
             .iter()
-            .map(|it| (it.name.to_ascii_lowercase(), it.clone()))
+            .map(|(it, _)| (it.name.to_ascii_lowercase(), it.clone()))
             .collect();
 
         let mut quick_items: Vec<DesktopItem> = self.desktop_items.clone();
@@ -1075,7 +1307,7 @@ impl AppRuntime {
                 match &tab.source {
                     BoxSource::Organizer { items: names, .. } => {
                         for n in names {
-                            if let Some(it) = desktop_map.get(&n.to_ascii_lowercase()) {
+                            if let Some(it) = cabinet_map.get(&n.to_ascii_lowercase()) {
                                 items.push(it.clone());
                             }
                         }
@@ -1144,9 +1376,15 @@ impl AppRuntime {
         if let Some(ref qb) = self.quick_box {
             qb.update_items(self.cfg.quick_box.clone(), quick_items, quick_icons);
         }
+        if self.netscreen_hidden {
+            for win in self.box_windows.values() {
+                win.set_visible(false);
+            }
+        }
     }
 
     fn sync_watchers(&mut self) {
+        self.cabinet_layout.ensure_cabinet_dirs();
         let mut dirs = Vec::new();
         if let Some(ud) = user_desktop_dir() {
             dirs.push(ud);
@@ -1154,6 +1392,8 @@ impl AppRuntime {
         if let Some(pd) = public_desktop_dir() {
             dirs.push(pd);
         }
+        dirs.push(self.cabinet_layout.cabinet_user.clone());
+        dirs.push(self.cabinet_layout.cabinet_public.clone());
         for b in &self.cfg.boxes {
             for t in &b.tabs {
                 if let BoxSource::MapFolder { root_path, .. } = &t.source {
@@ -1191,30 +1431,23 @@ impl AppRuntime {
             return;
         }
 
-        let next = compute_double_click_toggle(
-            self.cfg.general.show_boxes,
-            self.cfg.general.hide_desktop_icons,
-            self.restore_native_icons_on_unhide,
-        );
-        self.cfg.general.show_boxes = next.show_boxes;
-        self.cfg.general.hide_desktop_icons = next.hide_desktop_icons;
-        self.restore_native_icons_on_unhide = next.restore_native_icons_on_unhide;
-
-        for win in self.box_windows.values() {
-            win.set_visible(next.show_boxes);
-            if next.show_boxes {
-                apply_desktop_z_order(win.hwnd(), self.peek_topmost);
+        // Netscreen toggle: hides boxes + native SysListView32 (C) without moving cabinet files;
+        // second double-click restores both boxes (A/B) and native desktop (C).
+        self.netscreen_hidden = !self.netscreen_hidden;
+        if self.netscreen_hidden {
+            for win in self.box_windows.values() {
+                win.set_visible(false);
+            }
+            let _ = set_native_desktop_icons_visible(false);
+        } else {
+            let _ = set_native_desktop_icons_visible(true);
+            if self.cfg.general.show_boxes {
+                for win in self.box_windows.values() {
+                    win.set_visible(true);
+                }
+                self.sync_boxes_z_order();
             }
         }
-        if next.native_icons_visible {
-            let _ = set_native_desktop_icons_visible(true);
-        } else if self.cfg.general.hide_desktop_icons {
-            self.hide_retry_count = 0;
-            self.apply_hide_desktop_icons();
-        } else {
-            let _ = set_native_desktop_icons_visible(false);
-        }
-        let _ = self.cfg.save();
     }
 
     fn on_display_change(&mut self) {
@@ -1356,8 +1589,8 @@ unsafe extern "system" fn controller_wndproc(
                 unsafe {
                     let _ = KillTimer(hwnd, TIMER_DEBOUNCE_FS);
                 }
-                if app.cfg.organize.realtime_arrange {
-                    app.organize_desktop();
+                if app.cfg.organize.realtime_arrange && app.cfg.general.show_boxes {
+                    app.organize_desktop_inner(false);
                 } else {
                     app.reload_all_views();
                 }
@@ -1439,13 +1672,17 @@ unsafe extern "system" fn controller_wndproc(
                         .unwrap_or(false);
                     app.tray.show_menu(
                         app.cfg.general.show_boxes,
-                        app.cfg.general.hide_desktop_icons,
+                        app.peek_topmost,
                         qb_vis,
                         &app.dispatcher,
                     );
                 } else if mouse_msg == WM_LBUTTONUP {
                     app.handle_action(AppAction::TogglePeekTopmost);
                 }
+                return LRESULT(0);
+            }
+            WM_CLOSE => {
+                app.handle_action(AppAction::ExitApp);
                 return LRESULT(0);
             }
             WM_DESTROY => {
@@ -1468,8 +1705,13 @@ pub struct DoubleClickToggleState {
     pub native_icons_visible: bool,
 }
 
-/// Computes the state transition when the user double-clicks an empty area of the desktop.
-/// Preserves `hide_desktop_icons` so reopening boxes never unexpectedly reveals native desktop icons.
+/// Computes box visibility toggle state under per-icon cabinet separation:
+/// native desktop remains visible (`hide_desktop_icons == false`) so unboxed items stay on desktop.
+pub fn compute_show_boxes_toggle(current_show_boxes: bool) -> (bool, bool) {
+    let next_show = !current_show_boxes;
+    (next_show, false)
+}
+
 pub fn compute_double_click_toggle(
     show_boxes: bool,
     hide_desktop_icons: bool,
@@ -1535,5 +1777,29 @@ mod tests {
         assert!(!second.hide_desktop_icons);
         assert!(!second.restore_native_icons_on_unhide);
         assert!(second.native_icons_visible);
+    }
+
+    #[test]
+    fn show_boxes_toggle_keeps_native_desktop_visible_for_unboxed_items() {
+        // Under per-icon cabinet separation, toggling boxes never hides the native SysListView32.
+        assert_eq!(compute_show_boxes_toggle(true), (false, false));
+        assert_eq!(compute_show_boxes_toggle(false), (true, false));
+    }
+
+    #[test]
+    fn pinned_whitelist_survives_roundtrip_and_clears_cleanly() {
+        let mut cfg = AppConfig::default();
+        cfg.add_desktop_pinned("C.png");
+        cfg.add_desktop_pinned("c.png");
+        assert_eq!(cfg.desktop_pinned_items.len(), 1);
+        assert!(cfg.is_desktop_pinned("C.PNG"));
+
+        cfg.remove_desktop_pinned("c.png");
+        assert!(!cfg.is_desktop_pinned("C.png"));
+
+        cfg.add_desktop_pinned("StayA.txt");
+        cfg.add_desktop_pinned("StayB.lnk");
+        cfg.clear_desktop_pinned();
+        assert!(cfg.desktop_pinned_items.is_empty());
     }
 }

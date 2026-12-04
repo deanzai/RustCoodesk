@@ -12,6 +12,7 @@ pub enum ItemMenuCmd {
     Open,
     OpenAsAdmin,
     OpenInExplorer,
+    MoveOutToDesktop,
     Rename,
     CopyPath,
     DeleteToRecycleBin,
@@ -104,6 +105,11 @@ pub enum AppAction {
         item_names: Vec<String>,
         target_box_id: String,
     },
+    MoveItemsToDesktop {
+        box_id: Option<String>,
+        item_names: Vec<String>,
+    },
+    ClearDesktopPinnedWhitelist,
     NewFolderInBox {
         box_id: String,
     },

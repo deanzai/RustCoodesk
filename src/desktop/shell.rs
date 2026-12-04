@@ -128,7 +128,7 @@ pub fn enumerate_folder_items(dir: &Path, include_parent_entry: bool) -> Vec<Des
     read_dir_items(dir, include_parent_entry)
 }
 
-fn read_dir_items(dir: &Path, include_parent_entry: bool) -> Vec<DesktopItem> {
+pub(crate) fn read_dir_items(dir: &Path, include_parent_entry: bool) -> Vec<DesktopItem> {
     let mut items = Vec::new();
     if include_parent_entry {
         items.push(DesktopItem {

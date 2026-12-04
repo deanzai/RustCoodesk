@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_BOTTOM, IDC_ARROW, IDC_SIZENESW,
     IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MA_NOACTIVATE, MF_BYPOSITION, MF_CHECKED, MF_GRAYED,
     MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOWNA, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WINDOWPOS,
+    SWP_NOZORDER, SW_HIDE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WINDOWPOS,
     WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
     WM_RBUTTONUP, WM_SETCURSOR, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_ACCEPTFILES,
@@ -32,7 +32,9 @@ const WM_MOUSEHOVER: u32 = 0x02A1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 use crate::config::{AppConfig, BoxSource, BoxTheme, DeskBox, IconSize, SortKind, ViewMode};
-use crate::desktop::host::{apply_desktop_z_order, desktop_insert_after_hwnd};
+use crate::desktop::host::{
+    apply_desktop_z_order, desktop_insert_after_hwnd, show_desktop_box_no_activate,
+};
 use crate::desktop::shell::IconBitmap;
 use crate::rules::{DesktopItem, TimeGroup};
 use crate::ui::actions::{ActionDispatcher, AppAction, ItemMenuCmd};
@@ -95,6 +97,12 @@ enum DragOp {
         ctrl: bool,
         shift: bool,
         base_selected: HashSet<PathBuf>,
+        moved: bool,
+    },
+    DragItems {
+        start_cursor: POINT,
+        item_names: Vec<String>,
+        is_organizer: bool,
         moved: bool,
     },
 }
@@ -287,8 +295,13 @@ impl BoxWindow {
         if unsafe { !IsWindow(self.hwnd).as_bool() } {
             return;
         }
-        unsafe {
-            let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
+        if visible {
+            let peek = self.state.borrow().peek_topmost;
+            show_desktop_box_no_activate(self.hwnd, peek);
+        } else {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
         }
     }
 
@@ -1160,6 +1173,58 @@ fn finish_drag_op(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
         DragOp::SelectBox { .. } => {
             render_state(hwnd, state_rc);
         }
+        DragOp::DragItems {
+            item_names,
+            is_organizer,
+            moved,
+            ..
+        } => {
+            if !moved || item_names.is_empty() {
+                return;
+            }
+            let mut cur = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut cur);
+            }
+            let (box_id, self_rc, others, dispatcher) = {
+                let st = state_rc.borrow();
+                let h = effective_height(&st.data, st.hover_expanded_temp);
+                (
+                    st.box_id.clone(),
+                    RECT {
+                        left: st.data.x,
+                        top: st.data.y,
+                        right: st.data.x + st.data.width,
+                        bottom: st.data.y + h,
+                    },
+                    st.other_boxes.clone(),
+                    st.dispatcher.clone(),
+                )
+            };
+            if cur.x >= self_rc.left
+                && cur.x < self_rc.right
+                && cur.y >= self_rc.top
+                && cur.y < self_rc.bottom
+            {
+                return;
+            }
+            for (oid, _, orc) in others {
+                if cur.x >= orc.left && cur.x < orc.right && cur.y >= orc.top && cur.y < orc.bottom
+                {
+                    dispatcher.dispatch(AppAction::MoveItemsToBox {
+                        item_names,
+                        target_box_id: oid,
+                    });
+                    return;
+                }
+            }
+            if is_organizer {
+                dispatcher.dispatch(AppAction::MoveItemsToDesktop {
+                    box_id: Some(box_id),
+                    item_names,
+                });
+            }
+        }
     }
 }
 
@@ -1261,6 +1326,11 @@ unsafe fn handle_box_msg(
                     DragOp::SelectBox { .. } => {
                         (2u8, POINT::default(), 0, 0, false, None, RECT::default())
                     }
+                    DragOp::DragItems {
+                        start_cursor,
+                        moved,
+                        ..
+                    } => (3u8, *start_cursor, 0, 0, *moved, None, RECT::default()),
                 })
             };
             if let Some((kind, start_cursor, orig_x, orig_y, moved, edge_opt, orig_rect)) =
@@ -1346,7 +1416,7 @@ unsafe fn handle_box_msg(
                             render_state(hwnd, state_rc);
                         }
                     }
-                    _ => {
+                    2 => {
                         let (mut cx, mut cy) = lparam_xy(lparam);
                         let now_ms = unsafe { GetTickCount64() };
                         let should_render = {
@@ -1414,6 +1484,30 @@ unsafe fn handle_box_msg(
                         };
                         if should_render {
                             render_state(hwnd, state_rc);
+                        }
+                    }
+                    _ => {
+                        let dx = cur.x - start_cursor.x;
+                        let dy = cur.y - start_cursor.y;
+                        let is_moved = moved || dx.abs() > 6 || dy.abs() > 6;
+                        {
+                            let mut st = state_rc.borrow_mut();
+                            if let Some(DragOp::DragItems {
+                                moved: ref mut m, ..
+                            }) = st.drag_op
+                            {
+                                *m = is_moved;
+                            }
+                        }
+                        if is_moved {
+                            unsafe {
+                                if let Ok(hc) = LoadCursorW(
+                                    None,
+                                    windows::Win32::UI::WindowsAndMessaging::IDC_HAND,
+                                ) {
+                                    let _ = SetCursor(hc);
+                                }
+                            }
                         }
                     }
                 }
@@ -1643,6 +1737,32 @@ unsafe fn handle_box_msg(
                                 st.selected_paths.clear();
                                 st.selected_paths.insert(item_path);
                                 st.selection_anchor = Some(idx);
+                            }
+                            if item_name != ".." && !ctrl && !shift {
+                                let is_organizer = matches!(
+                                    st.data.active_tab_ref().map(|t| &t.source),
+                                    Some(BoxSource::Organizer { .. })
+                                );
+                                let drag_names: Vec<String> = st
+                                    .layout_items
+                                    .iter()
+                                    .filter(|r| {
+                                        r.item.name != ".."
+                                            && st.selected_paths.contains(&r.item.path)
+                                    })
+                                    .map(|r| r.item.name.clone())
+                                    .collect();
+                                if !drag_names.is_empty()
+                                    && (is_organizer || !st.other_boxes.is_empty())
+                                {
+                                    st.drag_op = Some(DragOp::DragItems {
+                                        start_cursor: cur,
+                                        item_names: drag_names,
+                                        is_organizer,
+                                        moved: false,
+                                    });
+                                    start_capture = true;
+                                }
                             }
                         } else {
                             if !ctrl && !shift {
@@ -1906,6 +2026,19 @@ fn show_box_context_menu(
                 }
             }
 
+            let is_organizer = matches!(
+                data.active_tab_ref().map(|t| &t.source),
+                Some(BoxSource::Organizer { .. })
+            );
+            if is_organizer {
+                let out_lbl = if multi {
+                    HSTRING::from(format!("移出到桌面 ({count} 项)"))
+                } else {
+                    HSTRING::from("移出到桌面")
+                };
+                let _ = AppendMenuW(menu, MF_STRING, 8, PCWSTR(out_lbl.as_ptr()));
+            }
+
             if !multi {
                 let _ = AppendMenuW(menu, MF_STRING, 4, w!("重命名"));
             }
@@ -1922,6 +2055,19 @@ fn show_box_context_menu(
                 HSTRING::from("删除到回收站")
             };
             let _ = AppendMenuW(menu, MF_STRING, 6, PCWSTR(del_lbl.as_ptr()));
+            let is_organizer = matches!(
+                data.active_tab_ref().map(|t| &t.source),
+                Some(BoxSource::Organizer { .. })
+            );
+            if is_organizer {
+                let out_lbl = if multi {
+                    HSTRING::from(format!("移出到桌面 ({count} 项)"))
+                } else {
+                    HSTRING::from("移出到桌面")
+                };
+                let _ = AppendMenuW(menu, MF_STRING, 8, PCWSTR(out_lbl.as_ptr()));
+            }
+
             if !multi {
                 let _ = AppendMenuW(menu, MF_STRING, 7, w!("属性"));
             }
@@ -1953,6 +2099,7 @@ fn show_box_context_menu(
                 5 => Some(ItemMenuCmd::CopyPath),
                 6 => Some(ItemMenuCmd::DeleteToRecycleBin),
                 7 => Some(ItemMenuCmd::Properties),
+                8 => Some(ItemMenuCmd::MoveOutToDesktop),
                 _ => None,
             };
             if let Some(c) = mapped {

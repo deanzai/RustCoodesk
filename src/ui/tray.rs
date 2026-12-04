@@ -68,7 +68,7 @@ impl TrayIcon {
     pub fn show_menu(
         &self,
         boxes_visible: bool,
-        desktop_icons_hidden: bool,
+        peek_topmost: bool,
         quick_visible: bool,
         dispatcher: &ActionDispatcher,
     ) {
@@ -93,13 +93,13 @@ impl TrayIcon {
             let _ = AppendMenuW(
                 menu,
                 MF_STRING
-                    | if desktop_icons_hidden {
+                    | if peek_topmost {
                         MF_CHECKED
                     } else {
                         MF_UNCHECKED
                     },
                 6,
-                w!("隐藏系统桌面图标"),
+                w!("置顶查看桌面盒子 (Alt+D)"),
             );
             let _ = AppendMenuW(
                 menu,
@@ -140,7 +140,7 @@ impl TrayIcon {
                 3 => dispatcher.dispatch(AppAction::CreateMapBox),
                 4 => dispatcher.dispatch(AppAction::CreateRecentBox),
                 5 => dispatcher.dispatch(AppAction::ToggleShowBoxes),
-                6 => dispatcher.dispatch(AppAction::ToggleNativeDesktopIcons),
+                6 => dispatcher.dispatch(AppAction::TogglePeekTopmost),
                 7 => dispatcher.dispatch(AppAction::ToggleQuickBox),
                 8 => dispatcher.dispatch(AppAction::BackupLayoutManual),
                 12 => dispatcher.dispatch(AppAction::RestoreLatestCoodeskerBackup),
@@ -304,7 +304,8 @@ unsafe extern "system" fn ll_kb_proc(
                 {
                     let now = GetTickCount64();
                     let prev = LAST_ALT_UP_MS.swap(now, Ordering::Relaxed);
-                    if now.saturating_sub(prev) <= 350 {
+                    let alt_dbl_ms = (GetDoubleClickTime() as u64).clamp(450, 650);
+                    if now.saturating_sub(prev) <= alt_dbl_ms {
                         let taps = ALT_TAP_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
                         if taps >= 1 {
                             ALT_TAP_COUNT.store(0, Ordering::Relaxed);

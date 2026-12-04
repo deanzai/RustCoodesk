@@ -11,7 +11,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
     SendMessageTimeoutW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_HWNDNEXT, GW_OWNER, HWND_BOTTOM,
     HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SMTO_NORMAL, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW, SW_SHOWNA, SW_SHOWNOACTIVATE, WS_EX_TOPMOST,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNA, SW_SHOWNOACTIVATE,
+    WS_EX_TOPMOST,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,7 +246,8 @@ unsafe fn is_visible_normal_app_window(hwnd: HWND) -> bool {
 }
 
 struct DesktopZAnchor {
-    insert_after: HWND,
+    candidates_above_desktop: Vec<HWND>,
+    fallback_anchor: HWND,
     seen_box_behind_desktop: bool,
     seen_box_above_app: bool,
 }
@@ -253,7 +255,7 @@ struct DesktopZAnchor {
 fn scan_desktop_z_anchor(box_hwnds: &[HWND]) -> DesktopZAnchor {
     let handles = find_desktop_handles(false);
     let mut first_desktop: Option<HWND> = None;
-    let mut last_normal_above_desktop: Option<HWND> = None;
+    let mut candidates_above_desktop = Vec::new();
     let mut seen_any_box = false;
     let mut seen_box_behind_desktop = false;
     let mut seen_box_above_app = false;
@@ -283,7 +285,7 @@ fn scan_desktop_z_anchor(box_hwnds: &[HWND]) -> DesktopZAnchor {
                     if seen_any_box {
                         seen_box_above_app = true;
                     }
-                    last_normal_above_desktop = Some(cur);
+                    candidates_above_desktop.push(cur);
                 }
             }
 
@@ -291,23 +293,88 @@ fn scan_desktop_z_anchor(box_hwnds: &[HWND]) -> DesktopZAnchor {
         }
     }
 
-    let insert_after = if first_desktop.is_some() {
-        last_normal_above_desktop.unwrap_or(HWND_TOP)
+    let fallback_anchor = if first_desktop.is_some() {
+        HWND_TOP
     } else {
         HWND_BOTTOM
     };
 
     DesktopZAnchor {
-        insert_after,
+        candidates_above_desktop,
+        fallback_anchor,
         seen_box_behind_desktop,
         seen_box_above_app,
     }
 }
 
-/// Returns the safest Win32 Z-order anchor (`last_normal_app` or `HWND_TOP`) so desktop
-/// boxes always stay **above** `Progman`/`WorkerW` wallpaper and **below** open applications.
+/// Inserts `hwnd` after the lowest reachable normal application window above the desktop,
+/// falling back upward if a window rejects UIPI reordering, or to `fallback_anchor` if none.
+unsafe fn set_window_below_candidates(
+    hwnd: HWND,
+    anchor: &DesktopZAnchor,
+    extra_flags: windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS,
+) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | extra_flags;
+    // SAFETY: Caller verified `hwnd` is a valid window handle.
+    unsafe {
+        for &cand in anchor.candidates_above_desktop.iter().rev() {
+            if SetWindowPos(hwnd, cand, 0, 0, 0, 0, flags).is_ok() {
+                return;
+            }
+        }
+        let _ = SetWindowPos(hwnd, anchor.fallback_anchor, 0, 0, 0, 0, flags);
+    }
+}
+
+/// Returns the safest Win32 Z-order anchor (`last_normal_app` or `HWND_TOP`/`HWND_BOTTOM`)
+/// so desktop boxes stay **above** `Progman`/`WorkerW` wallpaper and **below** open apps.
 pub fn desktop_insert_after_hwnd() -> HWND {
-    scan_desktop_z_anchor(&[]).insert_after
+    let anchor = scan_desktop_z_anchor(&[]);
+    anchor
+        .candidates_above_desktop
+        .last()
+        .copied()
+        .unwrap_or(anchor.fallback_anchor)
+}
+
+/// Atomically reveals a box window directly at its desktop Z-order level without ever
+/// flashing in front of foreground applications.
+pub fn show_desktop_box_no_activate(hwnd: HWND, peek_topmost: bool) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    // SAFETY: Standard Win32 SetWindowPos with SWP_SHOWWINDOW | SWP_NOACTIVATE.
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        if peek_topmost {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            return;
+        }
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as usize;
+        if (ex_style & (WS_EX_TOPMOST.0 as usize)) != 0 {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        let anchor = scan_desktop_z_anchor(&[hwnd]);
+        set_window_below_candidates(hwnd, &anchor, SWP_SHOWWINDOW);
+    }
 }
 
 /// Places a desktop box window cleanly directly above the desktop wallpaper or peek topmost.
@@ -333,21 +400,23 @@ pub fn apply_desktop_z_order(hwnd: HWND, peek_topmost: bool) {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 );
             }
-        }
-        let insert_after = if peek_topmost {
-            HWND_TOPMOST
+            let anchor = scan_desktop_z_anchor(&[hwnd]);
+            set_window_below_candidates(
+                hwnd,
+                &anchor,
+                windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0),
+            );
         } else {
-            scan_desktop_z_anchor(&[hwnd]).insert_after
-        };
-        let _ = SetWindowPos(
-            hwnd,
-            insert_after,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
     }
 }
 
@@ -390,24 +459,44 @@ pub fn sync_desktop_boxes_z_order(box_hwnds: &[HWND], show_boxes: bool, peek_top
         return;
     }
 
-    // Re-insert all boxes in sequence directly behind `anchor.insert_after`
-    let mut prev = anchor.insert_after;
+    // Re-insert all boxes in sequence directly behind the lowest reachable app above desktop
+    let mut prev: Option<HWND> = None;
     // SAFETY: Standard Win32 SetWindowPos with SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE.
     unsafe {
         for &hwnd in box_hwnds {
             if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
                 continue;
             }
-            let _ = SetWindowPos(
-                hwnd,
-                prev,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-            prev = hwnd;
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as usize;
+            if (ex_style & (WS_EX_TOPMOST.0 as usize)) != 0 {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            if let Some(p) = prev {
+                let _ = SetWindowPos(
+                    hwnd,
+                    p,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            } else {
+                set_window_below_candidates(
+                    hwnd,
+                    &anchor,
+                    windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0),
+                );
+            }
+            prev = Some(hwnd);
         }
     }
 }

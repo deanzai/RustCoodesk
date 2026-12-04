@@ -53,6 +53,8 @@ pub enum CliAction {
     DeactivateOffline = 8,
     SmokeCheck = 100,
     RestoreCoodesker = 101,
+    ElevatedMove = 102,
+    RestoreCabinet = 103,
 }
 
 /// Parsed options from `getopt_w(..., L"f::w::t::p::d::s::")` (`FUN_140123a10`).
@@ -115,6 +117,20 @@ pub fn parse_cli_args(args: &[String]) -> CliInvocation {
             if action == CliAction::Gui {
                 action = CliAction::RestoreCoodesker;
             }
+            i += 1;
+            continue;
+        }
+        if arg == "--elevated-move" {
+            action = CliAction::ElevatedMove;
+            if i + 1 < args.len() {
+                i += 1;
+                positional.push(args[i].clone());
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "--restore-cabinet" {
+            action = CliAction::RestoreCabinet;
             i += 1;
             continue;
         }
@@ -213,6 +229,37 @@ pub fn execute_cli_action(inv: &CliInvocation) -> Option<i32> {
             crate::log_info!(
                 "CLI deactivate -> offline license disabled (saved={:?})",
                 res.is_ok()
+            );
+            Some(0)
+        }
+        CliAction::ElevatedMove => {
+            let Some(manifest) = inv.positional.first() else {
+                return Some(1);
+            };
+            match crate::desktop::cabinet::execute_move_manifest_file(std::path::Path::new(
+                manifest,
+            )) {
+                Ok(n) => {
+                    crate::log_info!("Elevated move completed ({n} items)");
+                    Some(0)
+                }
+                Err(e) => {
+                    crate::log_error!("Elevated move error: {e}");
+                    Some(1)
+                }
+            }
+        }
+        CliAction::RestoreCabinet => {
+            let layout = crate::desktop::cabinet::CabinetLayout::live();
+            let restored = crate::desktop::cabinet::restore_cabinet_items_to_desktop(
+                windows::Win32::Foundation::HWND::default(),
+                &layout,
+                None,
+                true,
+            );
+            crate::log_info!(
+                "CLI --restore-cabinet restored {} items back to desktop",
+                restored.len()
             );
             Some(0)
         }
