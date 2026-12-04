@@ -1,6 +1,7 @@
 pub mod blowfish_tables;
 pub mod coodesker_import;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,6 +9,7 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::desktop::host::{scale_rect_in_work_area, DisplayEnvironment, WorkArea};
 use crate::logging;
 
 #[derive(Debug, Error)]
@@ -524,6 +526,44 @@ pub struct LayoutEntry {
     pub is_coodesker: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxRectSnapshot {
+    pub id: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayLayoutProfile {
+    pub work_left: i32,
+    pub work_top: i32,
+    pub work_width: i32,
+    pub work_height: i32,
+    #[serde(default = "default_dpi_96")]
+    pub dpi: u32,
+    #[serde(default)]
+    pub boxes: Vec<BoxRectSnapshot>,
+}
+
+fn default_dpi_96() -> u32 {
+    96
+}
+
+impl DisplayLayoutProfile {
+    fn work_area(&self) -> WorkArea {
+        WorkArea {
+            left: self.work_left,
+            top: self.work_top,
+            right: self.work_left + self.work_width.max(180),
+            bottom: self.work_top + self.work_height.max(120),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     pub version: u32,
@@ -536,6 +576,10 @@ pub struct AppConfig {
     pub categories: Vec<CategoryRule>,
     pub boxes: Vec<DeskBox>,
     pub next_box_seq: u32,
+    #[serde(default)]
+    pub active_display_profile: String,
+    #[serde(default)]
+    pub display_layouts: HashMap<String, DisplayLayoutProfile>,
 }
 
 impl Default for AppConfig {
@@ -552,6 +596,8 @@ impl Default for AppConfig {
             categories,
             boxes: Vec::new(),
             next_box_seq: 1,
+            active_display_profile: String::new(),
+            display_layouts: HashMap::new(),
         }
     }
 }
@@ -773,6 +819,8 @@ impl AppConfig {
             coodesker_import::import_coodesker_backup_file(file_path, self).map_err(|msg| {
                 ConfigError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
             })?;
+            self.active_display_profile.clear();
+            self.display_layouts.clear();
             self.save()?;
             return Ok(());
         }
@@ -783,6 +831,8 @@ impl AppConfig {
             self.categories = restored.categories;
             self.theme = restored.theme;
             self.next_box_seq = self.next_box_seq.max(restored.next_box_seq);
+            self.active_display_profile = restored.active_display_profile;
+            self.display_layouts = restored.display_layouts;
             self.save()?;
             return Ok(());
         }
@@ -790,8 +840,152 @@ impl AppConfig {
         coodesker_import::import_coodesker_backup_file(file_path, self).map_err(|msg| {
             ConfigError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
         })?;
+        self.active_display_profile.clear();
+        self.display_layouts.clear();
         self.save()?;
         Ok(())
+    }
+
+    /// Saves the current box geometries under `env.profile_key` so subsequent remote/multi-DPI
+    /// sessions cannot overwrite this monitor's hand-tuned layout.
+    pub fn record_display_snapshot(&mut self, env: &DisplayEnvironment) {
+        let snaps = self
+            .boxes
+            .iter()
+            .map(|b| BoxRectSnapshot {
+                id: b.id.clone(),
+                x: b.x,
+                y: b.y,
+                width: b.width,
+                height: b.height,
+                collapsed: b.collapsed,
+            })
+            .collect();
+        self.active_display_profile = env.profile_key.clone();
+        self.display_layouts.insert(
+            env.profile_key.clone(),
+            DisplayLayoutProfile {
+                work_left: env.primary_work.left,
+                work_top: env.primary_work.top,
+                work_width: env.primary_work.width(),
+                work_height: env.primary_work.height(),
+                dpi: env.dpi,
+                boxes: snaps,
+            },
+        );
+    }
+
+    /// Clears stale per-monitor caches (used after importing/restoring a fresh layout)
+    /// and binds the imported layout as authoritative for `env`.
+    pub fn reset_display_layouts(&mut self, env: &DisplayEnvironment) {
+        self.display_layouts.clear();
+        self.record_display_snapshot(env);
+    }
+
+    /// Switches to `env`'s stored layout when the monitor resolution or DPI changes (e.g. RDP from
+    /// a 15.6" laptop and returning to a 2K host monitor). Preserves existing profile snapshots intact
+    /// and returns `true` if `self.boxes` or `active_display_profile` changed.
+    pub fn sync_display_profile(&mut self, env: &DisplayEnvironment) -> bool {
+        if self.active_display_profile.is_empty() {
+            self.record_display_snapshot(env);
+            return true;
+        }
+        if self.active_display_profile == env.profile_key {
+            if !self.display_layouts.contains_key(&env.profile_key) {
+                self.record_display_snapshot(env);
+                return true;
+            }
+            return false;
+        }
+
+        // Preserve an initial snapshot of the outgoing profile if none existed yet,
+        // without overwriting an already-saved authoritative layout.
+        let src_wa = if let Some(prev) = self.display_layouts.get(&self.active_display_profile) {
+            prev.work_area()
+        } else {
+            let max_r = self
+                .boxes
+                .iter()
+                .map(|b| b.x + b.width)
+                .max()
+                .unwrap_or(1920)
+                .max(800);
+            let max_b = self
+                .boxes
+                .iter()
+                .map(|b| b.y + b.height)
+                .max()
+                .unwrap_or(1080)
+                .max(600);
+            let inferred_wa = WorkArea {
+                left: 0,
+                top: 0,
+                right: max_r,
+                bottom: max_b,
+            };
+            let prev_key = self.active_display_profile.clone();
+            let prev_snaps = self
+                .boxes
+                .iter()
+                .map(|b| BoxRectSnapshot {
+                    id: b.id.clone(),
+                    x: b.x,
+                    y: b.y,
+                    width: b.width,
+                    height: b.height,
+                    collapsed: b.collapsed,
+                })
+                .collect();
+            self.display_layouts.insert(
+                prev_key,
+                DisplayLayoutProfile {
+                    work_left: inferred_wa.left,
+                    work_top: inferred_wa.top,
+                    work_width: inferred_wa.width(),
+                    work_height: inferred_wa.height(),
+                    dpi: env.dpi,
+                    boxes: prev_snaps,
+                },
+            );
+            inferred_wa
+        };
+
+        let dst_wa = env.primary_work;
+        if let Some(target_profile) = self.display_layouts.get(&env.profile_key).cloned() {
+            let by_id: HashMap<&str, &BoxRectSnapshot> = target_profile
+                .boxes
+                .iter()
+                .map(|s| (s.id.as_str(), s))
+                .collect();
+            for b in &mut self.boxes {
+                if let Some(snap) = by_id.get(b.id.as_str()) {
+                    b.x = snap.x;
+                    b.y = snap.y;
+                    b.width = snap.width;
+                    b.height = snap.height;
+                    b.collapsed = snap.collapsed;
+                } else {
+                    let (nx, ny, nw, nh) =
+                        scale_rect_in_work_area(b.x, b.y, b.width, b.height, src_wa, dst_wa);
+                    b.x = nx;
+                    b.y = ny;
+                    b.width = nw;
+                    b.height = nh;
+                }
+            }
+        } else {
+            for b in &mut self.boxes {
+                let (nx, ny, nw, nh) =
+                    scale_rect_in_work_area(b.x, b.y, b.width, b.height, src_wa, dst_wa);
+                b.x = nx;
+                b.y = ny;
+                b.width = nw;
+                b.height = nh;
+            }
+        }
+
+        self.record_display_snapshot(env);
+        true
     }
 
     pub fn delete_layout(&self, file_path: &Path) -> Result<(), ConfigError> {
@@ -877,5 +1071,59 @@ mod tests {
         assert_eq!(list.iter().filter(|e| !e.is_coodesker).count(), 1);
 
         let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn remote_laptop_switch_and_return_restores_exact_2k_layout() {
+        let env_2k = DisplayEnvironment {
+            profile_key: "0,0,2560,1440@96".to_string(),
+            primary_work: WorkArea {
+                left: 0,
+                top: 0,
+                right: 2560,
+                bottom: 1400,
+            },
+            dpi: 96,
+        };
+        let env_laptop_rdp = DisplayEnvironment {
+            profile_key: "0,0,1920,1080@144".to_string(),
+            primary_work: WorkArea {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1032,
+            },
+            dpi: 144,
+        };
+
+        let mut cfg = AppConfig::default();
+        cfg.boxes.push(DeskBox::new_organizer(
+            "box-1", "工作", None, 1566, 24, 960, 1320,
+        ));
+        cfg.record_display_snapshot(&env_2k);
+
+        // Connect via 15.6" laptop RDP: layout scales cleanly inside 1920x1032 without overwriting 2K
+        assert!(cfg.sync_display_profile(&env_laptop_rdp));
+        assert_eq!(cfg.active_display_profile, env_laptop_rdp.profile_key);
+        assert!(cfg.boxes[0].x + cfg.boxes[0].width <= 1920);
+        assert!(cfg.boxes[0].y + cfg.boxes[0].height <= 1032);
+
+        // Simulate adding a file while on remote session
+        if let BoxSource::Organizer { ref mut items, .. } = cfg.boxes[0].tabs[0].source {
+            items.push("RemoteNote.txt".to_string());
+        }
+
+        // Disconnect RDP and reopen on 2K local monitor -> exact 1-pixel restore + keep new file!
+        assert!(cfg.sync_display_profile(&env_2k));
+        assert_eq!(cfg.active_display_profile, env_2k.profile_key);
+        assert_eq!(cfg.boxes[0].x, 1566);
+        assert_eq!(cfg.boxes[0].y, 24);
+        assert_eq!(cfg.boxes[0].width, 960);
+        assert_eq!(cfg.boxes[0].height, 1320);
+        if let BoxSource::Organizer { ref items, .. } = cfg.boxes[0].tabs[0].source {
+            assert_eq!(items, &vec!["RemoteNote.txt".to_string()]);
+        } else {
+            panic!("expected organizer source");
+        }
     }
 }

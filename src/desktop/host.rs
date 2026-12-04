@@ -1,14 +1,17 @@
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetSystemMetrics,
-    GetWindow, IsWindow, IsWindowVisible, SendMessageTimeoutW, SetWindowPos, ShowWindow, GW_OWNER,
-    HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, SMTO_NORMAL, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW,
+    GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+    SendMessageTimeoutW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_HWNDNEXT, GW_OWNER, HWND_BOTTOM,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SMTO_NORMAL, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW, SW_SHOWNA, SW_SHOWNOACTIVATE, WS_EX_TOPMOST,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,7 +188,129 @@ pub fn is_native_desktop_icons_visible() -> bool {
     unsafe { IsWindow(target).as_bool() && IsWindowVisible(target).as_bool() }
 }
 
-/// Places a desktop box window cleanly at desktop level (`HWND_BOTTOM`) or peek topmost.
+unsafe fn is_dwm_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    // SAFETY: Standard DWMWA_CLOAKED query with matching 4-byte output buffer.
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    hr.is_ok() && cloaked != 0
+}
+
+unsafe fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    // SAFETY: `hwnd` is checked valid by caller.
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    if len == 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..len])
+    }
+}
+
+unsafe fn is_visible_normal_app_window(hwnd: HWND) -> bool {
+    // SAFETY: Standard Win32 read-only window state queries.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as usize;
+        if (ex_style & (WS_EX_TOPMOST.0 as usize)) != 0 {
+            return false;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() || rc.right <= rc.left || rc.bottom <= rc.top {
+            return false;
+        }
+        if is_dwm_cloaked(hwnd) {
+            return false;
+        }
+        let cls = window_class_name(hwnd);
+        !matches!(
+            cls.as_str(),
+            "RustCoodeskBoxWnd"
+                | "RustCoodeskQuickWnd"
+                | "RustCoodeskControllerWnd"
+                | "Progman"
+                | "WorkerW"
+                | "SHELLDLL_DefView"
+                | "SysListView32"
+        )
+    }
+}
+
+struct DesktopZAnchor {
+    insert_after: HWND,
+    seen_box_behind_desktop: bool,
+    seen_box_above_app: bool,
+}
+
+fn scan_desktop_z_anchor(box_hwnds: &[HWND]) -> DesktopZAnchor {
+    let handles = find_desktop_handles(false);
+    let mut first_desktop: Option<HWND> = None;
+    let mut last_normal_above_desktop: Option<HWND> = None;
+    let mut seen_any_box = false;
+    let mut seen_box_behind_desktop = false;
+    let mut seen_box_above_app = false;
+
+    // SAFETY: Read-only top-level Z-order walk bounded by `steps < 2048`.
+    unsafe {
+        let mut cur = GetTopWindow(None).unwrap_or_default();
+        let mut steps = 0usize;
+        while !cur.0.is_null() && steps < 2048 {
+            steps += 1;
+            let is_box = box_hwnds.contains(&cur);
+            if is_box {
+                seen_any_box = true;
+                if first_desktop.is_some() {
+                    seen_box_behind_desktop = true;
+                }
+            } else {
+                let is_desktop_host = ((!handles.worker_w.0.is_null() && cur == handles.worker_w)
+                    || (!handles.progman.0.is_null() && cur == handles.progman))
+                    && IsWindowVisible(cur).as_bool();
+
+                if is_desktop_host {
+                    if first_desktop.is_none() {
+                        first_desktop = Some(cur);
+                    }
+                } else if first_desktop.is_none() && is_visible_normal_app_window(cur) {
+                    if seen_any_box {
+                        seen_box_above_app = true;
+                    }
+                    last_normal_above_desktop = Some(cur);
+                }
+            }
+
+            cur = GetWindow(cur, GW_HWNDNEXT).unwrap_or_default();
+        }
+    }
+
+    let insert_after = if first_desktop.is_some() {
+        last_normal_above_desktop.unwrap_or(HWND_TOP)
+    } else {
+        HWND_BOTTOM
+    };
+
+    DesktopZAnchor {
+        insert_after,
+        seen_box_behind_desktop,
+        seen_box_above_app,
+    }
+}
+
+/// Returns the safest Win32 Z-order anchor (`last_normal_app` or `HWND_TOP`) so desktop
+/// boxes always stay **above** `Progman`/`WorkerW` wallpaper and **below** open applications.
+pub fn desktop_insert_after_hwnd() -> HWND {
+    scan_desktop_z_anchor(&[]).insert_after
+}
+
+/// Places a desktop box window cleanly directly above the desktop wallpaper or peek topmost.
 pub fn apply_desktop_z_order(hwnd: HWND, peek_topmost: bool) {
     if hwnd.0.is_null() {
         return;
@@ -195,22 +320,25 @@ pub fn apply_desktop_z_order(hwnd: HWND, peek_topmost: bool) {
         if !IsWindow(hwnd).as_bool() {
             return;
         }
+        if !peek_topmost {
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as usize;
+            if (ex_style & (WS_EX_TOPMOST.0 as usize)) != 0 {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
         let insert_after = if peek_topmost {
             HWND_TOPMOST
         } else {
-            HWND_BOTTOM
+            scan_desktop_z_anchor(&[hwnd]).insert_after
         };
-        if !peek_topmost {
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_NOTOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
         let _ = SetWindowPos(
             hwnd,
             insert_after,
@@ -220,6 +348,67 @@ pub fn apply_desktop_z_order(hwnd: HWND, peek_topmost: bool) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
+    }
+}
+
+/// Verifies all box windows remain visible (restoring if minimized/hidden by `Win+D` Show Desktop)
+/// and sit immediately above the desktop wallpaper without covering active application windows.
+/// Performs no `SetWindowPos` calls when the Z-order is already correct.
+pub fn sync_desktop_boxes_z_order(box_hwnds: &[HWND], show_boxes: bool, peek_topmost: bool) {
+    if !show_boxes || box_hwnds.is_empty() {
+        return;
+    }
+
+    let mut restored_visibility = false;
+    // SAFETY: Standard Win32 visibility/minimized state restoration without activating.
+    unsafe {
+        for &hwnd in box_hwnds {
+            if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
+                continue;
+            }
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                restored_visibility = true;
+            } else if !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOWNA);
+                restored_visibility = true;
+            }
+        }
+    }
+
+    if peek_topmost {
+        if restored_visibility {
+            for &hwnd in box_hwnds {
+                apply_desktop_z_order(hwnd, true);
+            }
+        }
+        return;
+    }
+
+    let anchor = scan_desktop_z_anchor(box_hwnds);
+    if !restored_visibility && !anchor.seen_box_behind_desktop && !anchor.seen_box_above_app {
+        return;
+    }
+
+    // Re-insert all boxes in sequence directly behind `anchor.insert_after`
+    let mut prev = anchor.insert_after;
+    // SAFETY: Standard Win32 SetWindowPos with SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE.
+    unsafe {
+        for &hwnd in box_hwnds {
+            if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
+                continue;
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                prev,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            prev = hwnd;
+        }
     }
 }
 
@@ -353,6 +542,177 @@ pub fn active_screen_work_area() -> WorkArea {
     primary_work_area()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayEnvironment {
+    pub profile_key: String,
+    pub primary_work: WorkArea,
+    pub dpi: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MonitorSnapshot {
+    mon: WorkArea,
+    work: WorkArea,
+    is_primary: bool,
+}
+
+unsafe extern "system" fn enum_monitor_snapshot_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rc: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    if lparam.0 == 0 {
+        return BOOL(1);
+    }
+    // SAFETY: `lparam` points to `Vec<MonitorSnapshot>` on caller's stack during synchronous enum.
+    unsafe {
+        let list = &mut *(lparam.0 as *mut Vec<MonitorSnapshot>);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            const MONITORINFOF_PRIMARY_VAL: u32 = 1;
+            list.push(MonitorSnapshot {
+                mon: WorkArea {
+                    left: info.rcMonitor.left,
+                    top: info.rcMonitor.top,
+                    right: info.rcMonitor.right,
+                    bottom: info.rcMonitor.bottom,
+                },
+                work: WorkArea {
+                    left: info.rcWork.left,
+                    top: info.rcWork.top,
+                    right: info.rcWork.right,
+                    bottom: info.rcWork.bottom,
+                },
+                is_primary: (info.dwFlags & MONITORINFOF_PRIMARY_VAL) != 0,
+            });
+        }
+    }
+    BOOL(1)
+}
+
+/// Captures a stable fingerprint of all active monitor geometries + system DPI
+/// (e.g. `"0,0,2560,1440@96"`), unaffected by minor taskbar auto-hide adjustments.
+pub fn current_display_environment() -> DisplayEnvironment {
+    let mut snaps: Vec<MonitorSnapshot> = Vec::new();
+    let ptr = &mut snaps as *mut Vec<MonitorSnapshot>;
+    // SAFETY: `EnumDisplayMonitors` synchronously invokes `enum_monitor_snapshot_proc`.
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(enum_monitor_snapshot_proc),
+            LPARAM(ptr as isize),
+        );
+    }
+    let dpi = unsafe { GetDpiForSystem() }.max(96);
+
+    if snaps.is_empty() {
+        let wa = primary_work_area();
+        return DisplayEnvironment {
+            profile_key: format!(
+                "{},{},{},{}@{dpi}",
+                wa.left,
+                wa.top,
+                wa.width(),
+                wa.height()
+            ),
+            primary_work: wa,
+            dpi,
+        };
+    }
+
+    let primary_work = snaps
+        .iter()
+        .find(|s| s.is_primary)
+        .or_else(|| snaps.first())
+        .map(|s| s.work)
+        .unwrap_or_else(primary_work_area);
+
+    snaps.sort_by_key(|s| (s.mon.left, s.mon.top, s.mon.width(), s.mon.height()));
+    let mut key_parts = Vec::with_capacity(snaps.len());
+    for s in &snaps {
+        key_parts.push(format!(
+            "{},{},{},{}",
+            s.mon.left,
+            s.mon.top,
+            s.mon.width(),
+            s.mon.height()
+        ));
+    }
+
+    DisplayEnvironment {
+        profile_key: format!("{}@{dpi}", key_parts.join(";")),
+        primary_work,
+        dpi,
+    }
+}
+
+/// Proportionally scales `(x, y, w, h)` from `src` work area into `dst` work area
+/// while preserving aspect/layout distribution and keeping minimum usable bounds.
+pub fn scale_rect_in_work_area(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    src: WorkArea,
+    dst: WorkArea,
+) -> (i32, i32, i32, i32) {
+    let src_w = src.width().max(1) as f64;
+    let src_h = src.height().max(1) as f64;
+    let dst_w = dst.width().max(180) as f64;
+    let dst_h = dst.height().max(120) as f64;
+
+    let rx = (x - src.left) as f64 / src_w;
+    let ry = (y - src.top) as f64 / src_h;
+    let rw = w as f64 / src_w;
+    let rh = h as f64 / src_h;
+
+    let nw = ((rw * dst_w).round() as i32).clamp(180, dst.width().max(180));
+    let nh = ((rh * dst_h).round() as i32).clamp(36, dst.height().max(36));
+    let nx =
+        (dst.left + (rx * dst_w).round() as i32).clamp(dst.left, (dst.right - nw).max(dst.left));
+    let ny = (dst.top + (ry * dst_h).round() as i32).clamp(dst.top, (dst.bottom - nh).max(dst.top));
+    (nx, ny, nw, nh)
+}
+
 pub fn unused_lresult() -> LRESULT {
     LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_z_anchor_and_sync_are_safe_without_real_explorer_windows() {
+        let _ = desktop_insert_after_hwnd();
+        sync_desktop_boxes_z_order(&[], true, false);
+        sync_desktop_boxes_z_order(&[HWND::default()], false, false);
+        sync_desktop_boxes_z_order(&[HWND::default()], true, false);
+        apply_desktop_z_order(HWND::default(), false);
+    }
+
+    #[test]
+    fn proportional_scaling_keeps_2k_layout_inside_1080p_without_overflow() {
+        let src = WorkArea {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1400,
+        };
+        let dst = WorkArea {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        let (x, y, w, h) = scale_rect_in_work_area(1566, 10, 987, 1343, src, dst);
+        assert!(x >= 0 && x + w <= dst.right);
+        assert!(y >= 0 && y + h <= dst.bottom);
+        assert!((w - 740).abs() <= 2);
+    }
 }

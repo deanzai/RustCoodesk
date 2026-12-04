@@ -19,20 +19,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, GetCursorPos, GetWindowLongPtrW, InsertMenuW, IsWindow, LoadCursorW,
     RegisterClassExW, SetCursor, SetWindowLongPtrW, ShowWindow, TrackPopupMenu, CS_DBLCLKS,
     CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_BOTTOM, IDC_ARROW, IDC_SIZENESW,
-    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOWNA, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WINDOWPOS, WM_CAPTURECHANGED,
-    WM_CREATE, WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MA_NOACTIVATE, MF_BYPOSITION, MF_CHECKED, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNA, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WINDOWPOS,
+    WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_ACCEPTFILES,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const WM_MOUSEHOVER: u32 = 0x02A1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 use crate::config::{AppConfig, BoxSource, BoxTheme, DeskBox, IconSize, SortKind, ViewMode};
-use crate::desktop::host::apply_desktop_z_order;
+use crate::desktop::host::{apply_desktop_z_order, desktop_insert_after_hwnd};
 use crate::desktop::shell::IconBitmap;
 use crate::rules::{DesktopItem, TimeGroup};
 use crate::ui::actions::{ActionDispatcher, AppAction, ItemMenuCmd};
@@ -1178,16 +1178,16 @@ unsafe fn handle_box_msg(
             };
             // SAFETY: `lparam` points to `WINDOWPOS`.
             let wp = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
-            if !peek {
-                wp.hwndInsertAfter = HWND_BOTTOM;
+            if !peek && (wp.flags & SWP_NOZORDER).0 == 0 && wp.hwndInsertAfter == HWND_BOTTOM {
+                wp.hwndInsertAfter = desktop_insert_after_hwnd();
             }
             if locked {
                 wp.flags |= SWP_NOMOVE | SWP_NOSIZE;
             }
             let _ = SWP_NOACTIVATE;
-            let _ = SWP_NOZORDER;
             LRESULT(0)
         }
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_NCHITTEST => LRESULT(HTCLIENT as isize),
         WM_SETCURSOR => {
             let mut pt = POINT::default();

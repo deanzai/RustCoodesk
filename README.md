@@ -4,7 +4,12 @@
 
 ## 核心功能
 
-- **零注入桌面宿主**：通过只读句柄探测定位 `Progman` / `WorkerW` / `SHELLDLL_DefView` / `SysListView32`，配合进程外 `SetWinEventHook` 与底层窗口 Z 序管理，避免因 `SetWindowsHookExW(WH_GETMESSAGE)` 注入资源管理器导致的闪退。
+- **零注入桌面宿主与稳固桌面层级**：
+  - 通过只读句柄探测定位 `Progman` / `WorkerW` / `SHELLDLL_DefView` / `SysListView32`，彻底告别因 `SetWindowsHookExW(WH_GETMESSAGE)` 注入 `explorer.exe` 导致的闪退；
+  - 动态锚定顶层 Z 序并配合全事件防抖与轻量自愈检查，保证盒子始终紧贴桌面壁纸正上方、正常应用窗口下方，切换应用或 `Win+D` 回到桌面后不会掉入壁纸背面消失。
+- **多分辨率 / 远程桌面布局隔离与自动还原**：
+  - 按「显示器像素布局 + 系统 DPI」独立记忆每个环境下的盒子坐标与尺寸；
+  - 从高分辨率主屏（如 2K）切换到小屏/高缩放笔记本远程会话时自动等比缩放适配，返回本地 2K 屏重新打开后精准还原原始布局，并保留远程期间整理进盒子的文件。
 - **桌面盒子与多标签整理**：
   - 按内置或自定义分类规则自动归类桌面文件、快捷方式与文件夹；
   - 支持盒子锁/解锁、各方向边缘平滑缩放、多选拖拽与移动、多标签页切换与文件夹映射（MapBox）；
@@ -20,10 +25,16 @@
 
 前往 [Releases](https://github.com/deanzai/RustCoodesk/releases) 下载：
 
-- **`RustCoodesk-Setup-x64.exe`**：原生 Windows 安装程序（默认安装至 `%LOCALAPPDATA%\RustCoodesk`，免管理员权限，支持开机自启、开始菜单快捷方式、自动迁移原版 Coodesker 布局及系统应用卸载）。
+- **`RustCoodesk-Setup-x64.exe`**：原生 Windows 安装程序（默认安装至 `%LOCALAPPDATA%\RustCoodesk`，免管理员权限，支持开机自启、开始菜单/桌面快捷方式、自动迁移原版 Coodesker 布局及系统应用卸载）。
 - **`RustCoodesk-v0.1.0-win64-portable.zip`**：绿色便携压缩包，解压后直接双击 `rust-coodesk.exe` 即可运行。
 
 > 二进制采用静态 CRT (`+crt-static`) 编译，仅依赖 Windows 系统内置 DLL，无需额外安装 VC++ 运行库。
+
+## 更新日志（近期修复）
+
+- 修复切换其他应用或回到桌面后盒子掉到壁纸背面消失、需切全屏才刷新的 Z 序问题；
+- 修复 2K 主机经 15.6 寸笔记本远程后再回本地屏幕时布局比例变形无法还原的问题；
+- 修复双击桌面空白隐藏图标后再次双击重新打开时将系统原生散落桌面图标全部放出的问题。
 
 ### 常用命令行参数
 

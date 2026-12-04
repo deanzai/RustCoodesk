@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
@@ -17,14 +17,17 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect,
     KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, TranslateMessage,
-    WindowFromPoint, EVENT_SYSTEM_FOREGROUND, MSG, SW_HIDE, SW_SHOW, WINEVENT_OUTOFCONTEXT,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    WindowFromPoint, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_SWITCHEND, MSG, SW_HIDE, SW_SHOW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
 };
 
 use crate::config::{AppConfig, BoxSource, DeskBox};
 use crate::desktop::host::{
-    apply_desktop_z_order, clamp_box_to_work_area, is_desktop_surface_hwnd, primary_work_area,
-    set_native_desktop_icons_visible,
+    apply_desktop_z_order, clamp_box_to_work_area, current_display_environment,
+    is_desktop_surface_hwnd, primary_work_area, set_native_desktop_icons_visible,
+    sync_desktop_boxes_z_order,
 };
 use crate::desktop::shell::{
     browse_for_folder, create_new_folder, delete_to_recycle_bin, enumerate_desktop_items,
@@ -51,9 +54,13 @@ use crate::ui::tray::{
 
 const TIMER_DEBOUNCE_FS: usize = 1;
 const TIMER_RETRY_HIDE_ICONS: usize = 2;
+const TIMER_ZORDER_SETTLE: usize = 3;
+const TIMER_WATCHDOG_ZORDER: usize = 4;
+const TIMER_DISPLAY_CHANGE: usize = 5;
 const CF_UNICODETEXT_VAL: u32 = 13;
 
 static CONTROLLER_HWND: AtomicUsize = AtomicUsize::new(0);
+static PENDING_ZORDER_SYNC: AtomicBool = AtomicBool::new(false);
 
 struct NativeIconsRestoreGuard;
 impl Drop for NativeIconsRestoreGuard {
@@ -97,10 +104,16 @@ pub fn run_app_ex(skip_startup_organize: bool) {
     let (tx, rx) = mpsc::channel::<AppAction>();
     let dispatcher = ActionDispatcher::new(tx, controller_hwnd);
 
+    let disp_env = current_display_environment();
     let mut cfg = AppConfig::load_or_default();
     if cfg.boxes.is_empty() {
-        let wa = primary_work_area();
+        let wa = disp_env.primary_work;
         cfg.seed_default_boxes(wa.width(), wa.height());
+        cfg.record_display_snapshot(&disp_env);
+    } else if cfg.advanced.handle_display_change {
+        let _ = cfg.sync_display_profile(&disp_env);
+    } else if cfg.active_display_profile.is_empty() {
+        cfg.record_display_snapshot(&disp_env);
     }
     cfg.maybe_daily_auto_backup();
     let _ = cfg.save();
@@ -110,12 +123,12 @@ pub fn run_app_ex(skip_startup_organize: bool) {
     let fg_hook = unsafe {
         SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_DESKTOPSWITCH,
             None,
             Some(win_event_fg_proc),
             0,
             0,
-            WINEVENT_OUTOFCONTEXT,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         )
     };
 
@@ -134,6 +147,7 @@ pub fn run_app_ex(skip_startup_organize: bool) {
         peek_topmost: false,
         hide_retry_count: 0,
         restore_native_icons_on_unhide: false,
+        display_change_pending: false,
     };
 
     state.apply_hide_desktop_icons();
@@ -155,6 +169,9 @@ pub fn run_app_ex(skip_startup_organize: bool) {
     }
 
     crate::log_info!("RustCoodesk message loop started");
+    unsafe {
+        let _ = SetTimer(controller_hwnd, TIMER_WATCHDOG_ZORDER, 650, None);
+    }
     let mut msg = MSG::default();
     unsafe {
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
@@ -165,6 +182,9 @@ pub fn run_app_ex(skip_startup_organize: bool) {
 
     CONTROLLER_HWND.store(0, Ordering::SeqCst);
     unsafe {
+        let _ = KillTimer(controller_hwnd, TIMER_WATCHDOG_ZORDER);
+        let _ = KillTimer(controller_hwnd, TIMER_ZORDER_SETTLE);
+        let _ = KillTimer(controller_hwnd, TIMER_DISPLAY_CHANGE);
         if !fg_hook.0.is_null() {
             let _ = UnhookWinEvent(fg_hook);
         }
@@ -202,9 +222,21 @@ struct AppRuntime {
     peek_topmost: bool,
     hide_retry_count: u8,
     restore_native_icons_on_unhide: bool,
+    display_change_pending: bool,
 }
 
 impl AppRuntime {
+    fn save_with_display_snapshot(&mut self) {
+        let env = current_display_environment();
+        self.cfg.record_display_snapshot(&env);
+        let _ = self.cfg.save();
+    }
+
+    fn sync_boxes_z_order(&self) {
+        let hwnds: Vec<HWND> = self.box_windows.values().map(|w| w.hwnd()).collect();
+        sync_desktop_boxes_z_order(&hwnds, self.cfg.general.show_boxes, self.peek_topmost);
+    }
+
     fn apply_hide_desktop_icons(&mut self) {
         let want_visible = !self.cfg.general.hide_desktop_icons;
         let ok = set_native_desktop_icons_visible(want_visible);
@@ -222,6 +254,8 @@ impl AppRuntime {
 
     fn finish_layout_restore(&mut self) {
         self.cfg.general.hide_desktop_icons = true;
+        let env = current_display_environment();
+        self.cfg.reset_display_layouts(&env);
         let _ = self.cfg.save();
         self.hide_retry_count = 0;
         self.apply_hide_desktop_icons();
@@ -261,7 +295,7 @@ impl AppRuntime {
                             260,
                         );
                         self.cfg.boxes.push(b);
-                        let _ = self.cfg.save();
+                        self.save_with_display_snapshot();
                         self.reload_all_views();
                     }
                 }
@@ -287,7 +321,7 @@ impl AppRuntime {
                         280,
                     );
                     self.cfg.boxes.push(b);
-                    let _ = self.cfg.save();
+                    self.save_with_display_snapshot();
                     self.sync_watchers();
                     self.reload_all_views();
                 }
@@ -297,7 +331,7 @@ impl AppRuntime {
                 let id = self.cfg.alloc_box_id();
                 let b = DeskBox::new_recent(id, wa.right - 340, wa.top + 40, 310, 320);
                 self.cfg.boxes.push(b);
-                let _ = self.cfg.save();
+                self.save_with_display_snapshot();
                 self.reload_all_views();
             }
             AppAction::UpdateBoxGeometry {
@@ -313,7 +347,7 @@ impl AppRuntime {
                     b.y = cy;
                     b.width = cw;
                     b.height = ch;
-                    let _ = self.cfg.save();
+                    self.save_with_display_snapshot();
                 }
                 self.reload_all_views();
             }
@@ -323,7 +357,7 @@ impl AppRuntime {
                     if b.collapsed {
                         b.pinned_expanded = false;
                     }
-                    let _ = self.cfg.save();
+                    self.save_with_display_snapshot();
                 }
                 self.reload_all_views();
             }
@@ -412,7 +446,7 @@ impl AppRuntime {
             AppAction::DisbandBox { box_id } => {
                 self.cfg.boxes.retain(|b| b.id != box_id);
                 self.box_windows.remove(&box_id);
-                let _ = self.cfg.save();
+                self.save_with_display_snapshot();
                 self.sync_watchers();
                 self.reload_all_views();
             }
@@ -429,7 +463,7 @@ impl AppRuntime {
                             self.cfg.boxes.insert(src_pos, src_box);
                         }
                         self.box_windows.remove(&source_id);
-                        let _ = self.cfg.save();
+                        self.save_with_display_snapshot();
                         self.reload_all_views();
                     }
                 }
@@ -447,7 +481,7 @@ impl AppRuntime {
                             DeskBox::new_organizer(nid, tab.title.clone(), None, nx, ny, nw, nh);
                         nb.tabs = vec![tab];
                         self.cfg.boxes.push(nb);
-                        let _ = self.cfg.save();
+                        self.save_with_display_snapshot();
                         self.reload_all_views();
                     }
                 }
@@ -480,7 +514,7 @@ impl AppRuntime {
                             nb.tabs = vec![tab];
                             self.cfg.boxes.push(nb);
                         }
-                        let _ = self.cfg.save();
+                        self.save_with_display_snapshot();
                         self.reload_all_views();
                     }
                 }
@@ -1187,15 +1221,11 @@ impl AppRuntime {
         if !self.cfg.advanced.handle_display_change {
             return;
         }
-        for b in &mut self.cfg.boxes {
-            let (cx, cy, cw, ch) = clamp_box_to_work_area(b.x, b.y, b.width, b.height);
-            b.x = cx;
-            b.y = cy;
-            b.width = cw;
-            b.height = ch;
+        let env = current_display_environment();
+        if self.cfg.sync_display_profile(&env) {
+            let _ = self.cfg.save();
+            self.reload_all_views();
         }
-        let _ = self.cfg.save();
-        self.reload_all_views();
     }
 }
 
@@ -1258,24 +1288,40 @@ fn create_controller_window() -> HWND {
 
 unsafe extern "system" fn win_event_fg_proc(
     _hook: HWINEVENTHOOK,
-    _event: u32,
-    hwnd: HWND,
+    event: u32,
+    _hwnd: HWND,
     _id_object: i32,
     _id_child: i32,
     _thread: u32,
     _time: u32,
 ) {
-    if is_desktop_surface_hwnd(hwnd) {
-        let ctrl = CONTROLLER_HWND.load(Ordering::Relaxed);
-        if ctrl != 0 {
-            unsafe {
-                let _ = PostMessageW(
-                    HWND(ctrl as *mut _),
-                    WM_APP_FOREGROUND_CHANGED,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
+    if !matches!(
+        event,
+        EVENT_SYSTEM_FOREGROUND
+            | EVENT_SYSTEM_SWITCHEND
+            | EVENT_SYSTEM_MINIMIZESTART
+            | EVENT_SYSTEM_MINIMIZEEND
+            | EVENT_SYSTEM_DESKTOPSWITCH
+    ) {
+        return;
+    }
+    let ctrl = CONTROLLER_HWND.load(Ordering::Relaxed);
+    if ctrl != 0
+        && PENDING_ZORDER_SYNC
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        let ok = unsafe {
+            PostMessageW(
+                HWND(ctrl as *mut _),
+                WM_APP_FOREGROUND_CHANGED,
+                WPARAM(0),
+                LPARAM(0),
+            )
+            .is_ok()
+        };
+        if !ok {
+            PENDING_ZORDER_SYNC.store(false, Ordering::Release);
         }
     }
 }
@@ -1322,6 +1368,33 @@ unsafe extern "system" fn controller_wndproc(
                 app.apply_hide_desktop_icons();
                 return LRESULT(0);
             }
+            WM_TIMER if wparam.0 == TIMER_ZORDER_SETTLE => {
+                unsafe {
+                    let _ = KillTimer(hwnd, TIMER_ZORDER_SETTLE);
+                }
+                app.sync_boxes_z_order();
+                return LRESULT(0);
+            }
+            WM_TIMER if wparam.0 == TIMER_WATCHDOG_ZORDER => {
+                if !app.display_change_pending && app.cfg.advanced.handle_display_change {
+                    let env = current_display_environment();
+                    if !app.cfg.active_display_profile.is_empty()
+                        && env.profile_key != app.cfg.active_display_profile
+                    {
+                        app.on_display_change();
+                    }
+                }
+                app.sync_boxes_z_order();
+                return LRESULT(0);
+            }
+            WM_TIMER if wparam.0 == TIMER_DISPLAY_CHANGE => {
+                unsafe {
+                    let _ = KillTimer(hwnd, TIMER_DISPLAY_CHANGE);
+                }
+                app.display_change_pending = false;
+                app.on_display_change();
+                return LRESULT(0);
+            }
             WM_APP_DOUBLE_ALT => {
                 if app.cfg.quick_box.enabled && app.cfg.quick_box.double_alt_toggle {
                     app.handle_action(AppAction::ToggleQuickBox);
@@ -1333,13 +1406,18 @@ unsafe extern "system" fn controller_wndproc(
                 return LRESULT(0);
             }
             WM_APP_FOREGROUND_CHANGED => {
-                for win in app.box_windows.values() {
-                    apply_desktop_z_order(win.hwnd(), app.peek_topmost);
+                PENDING_ZORDER_SYNC.store(false, Ordering::Release);
+                app.sync_boxes_z_order();
+                unsafe {
+                    let _ = SetTimer(hwnd, TIMER_ZORDER_SETTLE, 140, None);
                 }
                 return LRESULT(0);
             }
-            WM_DISPLAYCHANGE => {
-                app.on_display_change();
+            WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                app.display_change_pending = true;
+                unsafe {
+                    let _ = SetTimer(hwnd, TIMER_DISPLAY_CHANGE, 320, None);
+                }
                 return LRESULT(0);
             }
             WM_HOTKEY => {
