@@ -706,9 +706,15 @@ pub struct AppConfig {
     pub active_display_profile: String,
     #[serde(default)]
     pub display_layouts: HashMap<String, DisplayLayoutProfile>,
-    /// File names explicitly kept/pinned on the native desktop (never auto-swept into boxes).
+    /// Desktop paths explicitly excluded from automatic grouping.
     #[serde(default)]
     pub desktop_pinned_items: Vec<String>,
+    /// Desktop file identities indexed by original path, for rename detection.
+    #[serde(default)]
+    pub desktop_file_ids: HashMap<String, String>,
+    /// Screen coordinates of manually placed desktop icons.
+    #[serde(default)]
+    pub desktop_icon_positions: HashMap<String, [i32; 2]>,
     /// File open counts keyed by lowercased file name or path (for SortKind::OpenCount).
     #[serde(default)]
     pub open_counts: HashMap<String, u32>,
@@ -718,7 +724,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         let categories = CategoryRule::defaults();
         Self {
-            version: 5,
+            version: 6,
             general: GeneralConfig::default(),
             organize: OrganizeConfig::default(),
             theme: BoxTheme::default(),
@@ -731,6 +737,8 @@ impl Default for AppConfig {
             active_display_profile: String::new(),
             display_layouts: HashMap::new(),
             desktop_pinned_items: Vec::new(),
+            desktop_file_ids: HashMap::new(),
+            desktop_icon_positions: HashMap::new(),
             open_counts: HashMap::new(),
         }
     }

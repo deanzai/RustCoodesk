@@ -250,18 +250,9 @@ pub fn execute_cli_action(inv: &CliInvocation) -> Option<i32> {
             }
         }
         CliAction::RestoreCabinet => {
-            let layout = crate::desktop::cabinet::CabinetLayout::live();
-            let restored = crate::desktop::cabinet::restore_cabinet_items_to_desktop(
-                windows::Win32::Foundation::HWND::default(),
-                &layout,
-                None,
-                true,
-            );
-            crate::log_info!(
-                "CLI --restore-cabinet restored {} items back to desktop",
-                restored.len()
-            );
-            Some(0)
+            let mut cfg=AppConfig::load_or_default();
+            let layout=crate::desktop::cabinet::CabinetLayout::live();
+            Some(i32::from(crate::desktop::logical::migrate(&layout,&mut cfg,&AppConfig::config_path(),windows::Win32::Foundation::HWND::default()).is_err()))
         }
         CliAction::Gui | CliAction::SmokeCheck | CliAction::RestoreCoodesker => None,
     }

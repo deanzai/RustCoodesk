@@ -530,9 +530,8 @@ fn convert_single_tab(c: &LegacyCategory, box_id: &str, tab_idx: usize) -> BoxTa
 
 fn extract_item_name(app: &LegacyAppItem) -> String {
     let fp = app.file_path.trim();
-    if fp.starts_with("::{") {
-        // Virtual shell item; skip unless needed
-        return String::new();
+    if fp.starts_with("::{") || Path::new(fp).is_absolute() {
+        return fp.to_owned();
     }
     if !fp.is_empty() {
         if let Some(fname) = Path::new(fp).file_name().and_then(|s| s.to_str()) {
@@ -768,8 +767,16 @@ fn build_legacy_category_from_tab(id: u64, b: &DeskBox, tab: &BoxTab) -> LegacyC
                 .iter()
                 .enumerate()
                 .map(|(pos, name)| LegacyAppItem {
-                    file_path: String::new(),
-                    name: name.clone(),
+                    file_path: if Path::new(name).is_absolute() || name.starts_with("::{") {
+                        name.clone()
+                    } else {
+                        String::new()
+                    },
+                    name: Path::new(name)
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
                     position: pos as i32,
                 })
                 .collect(),

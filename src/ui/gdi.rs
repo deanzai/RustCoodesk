@@ -657,9 +657,9 @@ impl LayeredCanvas {
     }
 
     /// Ensures the raw pixel buffer does not exceed premultiplied bounds before `UpdateLayeredWindow`.
-    pub fn commit_to_window(&self, hwnd: HWND, x: i32, y: i32, master_alpha: u8) {
+    pub fn commit_to_window(&self, hwnd: HWND, x: i32, y: i32, master_alpha: u8) -> bool {
         if hwnd.0.is_null() || self.bits.is_null() {
-            return;
+            return false;
         }
         let pt_dst = POINT { x, y };
         let sz = SIZE {
@@ -675,7 +675,7 @@ impl LayeredCanvas {
         };
         // SAFETY: `self.hdc` holds a valid 32bpp DIBSection matching `sz`.
         unsafe {
-            let _ = UpdateLayeredWindow(
+            UpdateLayeredWindow(
                 hwnd,
                 None,
                 Some(&pt_dst),
@@ -685,7 +685,7 @@ impl LayeredCanvas {
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
-            );
+            ).is_ok()
         }
     }
 }

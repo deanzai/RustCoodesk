@@ -1,9 +1,10 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::desktop::logical::{is_loose_layer, resolve_desktop_drop_placements, DesktopViewSpec};
 use chrono::Local;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -16,16 +17,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuItem, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, GetCursorPos, GetWindowLongPtrW, InsertMenuW, IsWindow, LoadCursorW,
-    RegisterClassExW, SetCursor, SetWindowLongPtrW, ShowWindow, TrackPopupMenu, CS_DBLCLKS,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_BOTTOM, IDC_ARROW, IDC_SIZENESW,
-    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MA_NOACTIVATE, MF_BYPOSITION, MF_CHECKED, MF_GRAYED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WINDOWPOS,
-    WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_ACCEPTFILES,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    DestroyWindow, GetCursorPos, GetWindowLongPtrW, GetWindowRect, InsertMenuW, IsWindow,
+    IsWindowVisible, LoadCursorW, RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TrackPopupMenu, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT,
+    HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
+    MA_NOACTIVATE, MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WINDOWPOS, WM_CAPTURECHANGED, WM_CREATE,
+    WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_MOUSEHOVER: u32 = 0x02A1;
@@ -35,7 +37,8 @@ use crate::config::{
     AppConfig, BoxSource, BoxTheme, DeskBox, IconSize, SortKind, TextRepeat, ViewMode,
 };
 use crate::desktop::host::{
-    apply_desktop_z_order, desktop_insert_after_hwnd, show_desktop_box_no_activate,
+    apply_desktop_z_order, desktop_insert_after_hwnd, is_in_host_zorder_sync,
+    show_desktop_box_no_activate,
 };
 use crate::desktop::shell::IconBitmap;
 use crate::rules::{DesktopItem, TimeGroup};
@@ -112,11 +115,19 @@ enum DragOp {
     },
     DragItems {
         start_cursor: POINT,
+        cur_cursor: POINT,
         item_names: Vec<String>,
         is_organizer: bool,
         moved: bool,
     },
 }
+
+pub type BoxViewPayload = (
+    Vec<DesktopItem>,
+    HashMap<PathBuf, [i32; 2]>,
+    DesktopViewSpec,
+    HashMap<String, [i32; 2]>,
+);
 
 pub struct BoxWindow {
     hwnd: HWND,
@@ -133,6 +144,9 @@ struct BoxViewState {
     peek_topmost: bool,
     other_boxes: Vec<(String, String, RECT)>, // (id, title, rect) for merge menu / drag-merge
     items: Vec<DesktopItem>,
+    desktop_positions: HashMap<PathBuf, [i32; 2]>,
+    desktop_spec: DesktopViewSpec,
+    all_desktop_positions: HashMap<String, [i32; 2]>,
     icons: HashMap<PathBuf, Arc<IconBitmap>>,
     layout_items: Vec<DisplayRowItem>,
     note_rects: Vec<(String, RECT, RECT)>, // (note_id, row_rect, check_rect)
@@ -153,6 +167,7 @@ struct BoxViewState {
     hover_expanded_temp: bool,
     tracking_leave: bool,
     canvas: Option<LayeredCanvas>,
+    presented: bool,
     drag_op: Option<DragOp>,
     last_drag_render_ms: u64,
     dispatcher: ActionDispatcher,
@@ -200,6 +215,9 @@ impl BoxWindow {
             peek_topmost,
             other_boxes: Vec::new(),
             items: Vec::new(),
+            desktop_positions: HashMap::new(),
+            desktop_spec: DesktopViewSpec::default(),
+            all_desktop_positions: HashMap::new(),
             icons: HashMap::new(),
             layout_items: Vec::new(),
             note_rects: Vec::new(),
@@ -225,6 +243,7 @@ impl BoxWindow {
             hover_expanded_temp: false,
             tracking_leave: false,
             canvas: None,
+            presented: false,
             drag_op: None,
             last_drag_render_ms: 0,
             dispatcher,
@@ -265,15 +284,50 @@ impl BoxWindow {
             DragAcceptFiles(hwnd, true);
         }
         let win = Self { hwnd, state };
-        apply_window_blur(hwnd, cfg.advanced.box_blur, cfg.advanced.blur_degree);
+        apply_window_blur(
+            hwnd,
+            !is_loose_layer(&data.id) && cfg.advanced.box_blur,
+            cfg.advanced.blur_degree,
+        );
         win.render();
         win.set_visible(cfg.general.show_boxes);
         apply_desktop_z_order(hwnd, peek_topmost);
         Some(win)
     }
 
+    pub fn presented(&self) -> bool {
+        self.state.borrow().presented && unsafe { IsWindow(self.hwnd).as_bool() }
+    }
+
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    /// Returns `true` if `screen_pt` hits an interactive region of this window
+    /// (for loose desktop layers, only hits inside an icon cell, never transparent gaps).
+    pub fn hit_test_screen_point(&self, screen_pt: POINT) -> bool {
+        unsafe {
+            if !IsWindow(self.hwnd).as_bool() || !IsWindowVisible(self.hwnd).as_bool() {
+                return false;
+            }
+            let mut rc = RECT::default();
+            if GetWindowRect(self.hwnd, &mut rc).is_err()
+                || !pt_in_rect(&rc, screen_pt.x, screen_pt.y)
+            {
+                return false;
+            }
+        }
+        let st = self.state.borrow();
+        if !is_loose_layer(&st.box_id) {
+            return true;
+        }
+        let mut pt = screen_pt;
+        unsafe {
+            let _ = ScreenToClient(self.hwnd, &mut pt);
+        }
+        st.layout_items
+            .iter()
+            .any(|row| pt_in_rect(&row.rect, pt.x, pt.y))
     }
 
     pub fn update_data(
@@ -282,7 +336,7 @@ impl BoxWindow {
         cfg: &AppConfig,
         peek_topmost: bool,
         other_boxes: Vec<(String, String, RECT)>,
-        items: Vec<DesktopItem>,
+        (items, desktop_positions, desktop_spec, all_desktop_positions): BoxViewPayload,
         icons: HashMap<PathBuf, Arc<IconBitmap>>,
     ) {
         {
@@ -300,6 +354,9 @@ impl BoxWindow {
             st.peek_topmost = peek_topmost;
             st.other_boxes = other_boxes;
             st.items = items;
+            st.desktop_positions = desktop_positions;
+            st.desktop_spec = desktop_spec;
+            st.all_desktop_positions = all_desktop_positions;
             st.icons = icons;
             let valid: HashSet<PathBuf> = st.items.iter().map(|it| it.path.clone()).collect();
             st.selected_paths.retain(|p| valid.contains(p));
@@ -308,7 +365,11 @@ impl BoxWindow {
             }
         }
         if unsafe { IsWindow(self.hwnd).as_bool() } {
-            apply_window_blur(self.hwnd, cfg.advanced.box_blur, cfg.advanced.blur_degree);
+            apply_window_blur(
+                self.hwnd,
+                !is_loose_layer(&data.id) && cfg.advanced.box_blur,
+                cfg.advanced.blur_degree,
+            );
             self.render();
             self.set_visible(cfg.general.show_boxes);
             apply_desktop_z_order(self.hwnd, peek_topmost);
@@ -349,7 +410,7 @@ impl Drop for BoxWindow {
     }
 }
 
-fn effective_height(data: &DeskBox, hover_expanded_temp: bool) -> i32 {
+pub(crate) fn effective_height(data: &DeskBox, hover_expanded_temp: bool) -> i32 {
     if data.collapsed && !data.pinned_expanded && !hover_expanded_temp {
         TITLE_HEIGHT
     } else {
@@ -381,6 +442,7 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
     };
 
     let mut st = state_rc.borrow_mut();
+    st.presented = false;
     let Some(mut canvas) = st.canvas.take() else {
         return;
     };
@@ -405,7 +467,9 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
         };
 
         // Partitioned non-overlapping fill: eliminates dark overlap bands under title/tab bars.
-        if collapsed {
+        if is_loose_layer(&st.box_id) {
+            // Transparent gaps pass through to Explorer.
+        } else if collapsed {
             canvas.fill_round_rect(
                 0.0,
                 0.0,
@@ -543,6 +607,9 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
 
         // Header buttons
         for (btn, rc) in &st.btn_rects {
+            if is_loose_layer(&st.box_id) {
+                break;
+            }
             let is_hov = st.hovered_btn == Some(*btn);
             if is_hov {
                 canvas.fill_round_rect(
@@ -653,12 +720,8 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
                 }
             }
 
-            let content_top = if st.data.tabs.len() > 1 {
-                TITLE_HEIGHT + TAB_BAR_HEIGHT
-            } else {
-                TITLE_HEIGHT
-            };
-            let content_bottom = h - 4;
+            let content_top = box_content_top(&st.data);
+            let content_bottom = if is_loose_layer(&st.box_id) {h} else {h - 4};
             canvas.set_clip_rect(
                 0.0,
                 content_top as f32,
@@ -864,9 +927,13 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
                 }
 
                 // Draw items (defer single-selected item whose full name expands beyond normal cell)
-                let icon_px = match st.data.view_mode {
-                    ViewMode::Icon => grid_icon_px(&st.data),
-                    ViewMode::List => 22,
+                let icon_px = if is_loose_layer(&st.box_id) {
+                    st.desktop_spec.icon_px
+                } else {
+                    match st.data.view_mode {
+                        ViewMode::Icon => grid_icon_px(&st.data),
+                        ViewMode::List => 22,
+                    }
                 };
                 let single_selected = st.selected_paths.len() == 1;
                 let mut deferred_expanded: Option<(usize, RECT)> = None;
@@ -911,6 +978,15 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
                         }
                     }
 
+                    if is_loose_layer(&st.box_id) {
+                        canvas.fill_rect(
+                            rc.left as f32,
+                            rc.top as f32,
+                            (rc.right - rc.left) as f32,
+                            (rc.bottom - rc.top) as f32,
+                            0x01000000,
+                        );
+                    }
                     draw_box_row_item(
                         &mut canvas,
                         row,
@@ -938,6 +1014,9 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
                         true,
                     );
                 }
+
+                // Dragging items preview is rendered via the dedicated floating ghost window
+                // (`update_drag_ghost`) so it works across monitors and outside source bounds.
 
                 // Marquee selection overlay
                 if let Some(DragOp::SelectBox {
@@ -988,7 +1067,7 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
         }
     }
 
-    canvas.commit_to_window(hwnd, x, y, 255);
+    st.presented = canvas.commit_to_window(hwnd, x, y, 255);
     st.canvas = Some(canvas);
 }
 
@@ -1099,6 +1178,30 @@ fn grid_icon_px(data: &DeskBox) -> i32 {
 }
 
 fn recompute_layout(st: &mut BoxViewState) {
+    if is_loose_layer(&st.box_id) {
+        st.scroll_y = 0;
+        st.content_height = 0;
+        let cw = st.desktop_spec.cell_w;
+        let ch = st.desktop_spec.cell_h;
+        st.layout_items = st
+            .items
+            .iter()
+            .filter_map(|item| {
+                let &[left, top] = st.desktop_positions.get(&item.path)?;
+                Some(DisplayRowItem {
+                    item: item.clone(),
+                    icon: st.icons.get(&item.path).cloned(),
+                    rect: RECT {
+                        left,
+                        top,
+                        right: left + cw,
+                        bottom: top + ch,
+                    },
+                })
+            })
+            .collect();
+        return;
+    }
     let w = st.data.width.max(180);
     let right_pad = 8;
     let btn_y = (TITLE_HEIGHT - BTN_SIZE) / 2;
@@ -1366,7 +1469,9 @@ fn modifier_keys() -> (bool, bool) {
 
 #[inline]
 fn box_content_top(data: &DeskBox) -> i32 {
-    if data.tabs.len() > 1 {
+    if is_loose_layer(&data.id) {
+        0
+    } else if data.tabs.len() > 1 {
         TITLE_HEIGHT + TAB_BAR_HEIGHT
     } else {
         TITLE_HEIGHT
@@ -1395,7 +1500,104 @@ fn selected_items_in_order(st: &BoxViewState) -> Vec<DesktopItem> {
         .collect()
 }
 
+thread_local! {
+    static DRAG_GHOST_HWND: Cell<usize> = const { Cell::new(0) };
+    static DRAG_GHOST_SIZE: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+}
+
+unsafe extern "system" fn ghost_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn ensure_drag_ghost_hwnd() -> HWND {
+    let existing = DRAG_GHOST_HWND.with(Cell::get);
+    if existing != 0 {
+        let hwnd = HWND(existing as *mut _);
+        if unsafe { IsWindow(hwnd).as_bool() } {
+            return hwnd;
+        }
+    }
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(ghost_wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: w!("RustCoodeskDragGhostWnd"),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            w!("RustCoodeskDragGhostWnd"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            88,
+            104,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        if !hwnd.0.is_null() {
+            DRAG_GHOST_HWND.with(|c| c.set(hwnd.0 as usize));
+            DRAG_GHOST_SIZE.with(|c| c.set((0, 0)));
+        }
+        hwnd
+    }
+}
+
+fn update_drag_ghost(x: i32, y: i32, w: i32, h: i32) {
+    let hwnd = ensure_drag_ghost_hwnd();
+    if hwnd.0.is_null() {
+        return;
+    }
+    let w = w.max(32);
+    let h = h.max(32);
+    let prev = DRAG_GHOST_SIZE.with(Cell::get);
+    if prev != (w, h) {
+        if let Some(mut canvas) = LayeredCanvas::new(w, h) {
+            canvas.fill_round_rect(0.0, 0.0, w as f32, h as f32, 6.0, 0x3C3B_82F6);
+            canvas.stroke_round_rect(1.0, 1.0, (w - 2) as f32, (h - 2) as f32, 6.0, 1.5, 0xE693_C5FD);
+            canvas.commit_to_window(hwnd, x, y, 255);
+            DRAG_GHOST_SIZE.with(|c| c.set((w, h)));
+        }
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+fn hide_drag_ghost() {
+    let raw = DRAG_GHOST_HWND.with(Cell::get);
+    if raw != 0 {
+        let hwnd = HWND(raw as *mut _);
+        unsafe {
+            if IsWindow(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+}
+
 fn finish_drag_op(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
+    hide_drag_ghost();
     let op = {
         let mut st = state_rc.borrow_mut();
         st.drag_op.take()
@@ -1476,6 +1678,7 @@ fn finish_drag_op(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
             render_state(hwnd, state_rc);
         }
         DragOp::DragItems {
+            start_cursor,
             item_names,
             is_organizer,
             moved,
@@ -1503,11 +1706,7 @@ fn finish_drag_op(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
                     st.dispatcher.clone(),
                 )
             };
-            if cur.x >= self_rc.left
-                && cur.x < self_rc.right
-                && cur.y >= self_rc.top
-                && cur.y < self_rc.bottom
-            {
+            if !is_loose_layer(&box_id) && pt_in_rect(&self_rc, cur.x, cur.y) {
                 return;
             }
             for (oid, _, orc) in others {
@@ -1521,10 +1720,17 @@ fn finish_drag_op(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
                 }
             }
             if is_organizer {
-                dispatcher.dispatch(AppAction::MoveItemsToDesktop {
-                    box_id: Some(box_id),
-                    item_names,
-                });
+                let st = state_rc.borrow();
+                let dx = cur.x - start_cursor.x;
+                let dy = cur.y - start_cursor.y;
+                let placements = st.layout_items.iter().filter_map(|row| {
+                    let path = row.item.path.to_string_lossy();
+                    item_names.iter().any(|item| item == path.as_ref()).then(|| (
+                        path.into_owned(),
+                        [self_rc.left + row.rect.left + dx, self_rc.top + row.rect.top - st.scroll_y + dy],
+                    ))
+                }).collect();
+                dispatcher.dispatch(AppAction::MoveItemsToDesktop { placements });
             }
         }
     }
@@ -1545,7 +1751,11 @@ unsafe fn handle_box_msg(
             };
             // SAFETY: `lparam` points to `WINDOWPOS`.
             let wp = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
-            if !peek && (wp.flags & SWP_NOZORDER).0 == 0 && wp.hwndInsertAfter == HWND_BOTTOM {
+            if !peek
+                && !is_in_host_zorder_sync()
+                && (wp.flags & SWP_NOZORDER).0 == 0
+                && wp.hwndInsertAfter == HWND_BOTTOM
+            {
                 wp.hwndInsertAfter = desktop_insert_after_hwnd();
             }
             if locked {
@@ -1555,7 +1765,25 @@ unsafe fn handle_box_msg(
             LRESULT(0)
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+        WM_NCHITTEST => {
+            const HTTRANSPARENT_VAL: isize = -1;
+            let st = state_rc.borrow();
+            if is_loose_layer(&st.box_id) && st.drag_op.is_none() {
+                let (sx, sy) = lparam_xy(lparam);
+                let mut pt = POINT { x: sx, y: sy };
+                unsafe {
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                }
+                let on_icon = st
+                    .layout_items
+                    .iter()
+                    .any(|row| pt_in_rect(&row.rect, pt.x, pt.y));
+                if !on_icon {
+                    return LRESULT(HTTRANSPARENT_VAL);
+                }
+            }
+            LRESULT(HTCLIENT as isize)
+        }
         WM_SETCURSOR => {
             let mut pt = POINT::default();
             unsafe {
@@ -1792,16 +2020,124 @@ unsafe fn handle_box_msg(
                         let dx = cur.x - start_cursor.x;
                         let dy = cur.y - start_cursor.y;
                         let is_moved = moved || dx.abs() > 6 || dy.abs() > 6;
-                        {
+                        let ghost_rect = {
                             let mut st = state_rc.borrow_mut();
-                            if let Some(DragOp::DragItems {
-                                moved: ref mut m, ..
+                            let drag_names = if let Some(DragOp::DragItems {
+                                cur_cursor: ref mut cc,
+                                moved: ref mut m,
+                                ref item_names,
+                                ..
                             }) = st.drag_op
                             {
+                                *cc = cur;
                                 *m = is_moved;
+                                Some(item_names.clone())
+                            } else {
+                                None
+                            };
+                            if is_moved {
+                                let over_other = st.other_boxes.iter().any(|(_, _, orc)| {
+                                    cur.x >= orc.left
+                                        && cur.x < orc.right
+                                        && cur.y >= orc.top
+                                        && cur.y < orc.bottom
+                                });
+                                let inside_self = !is_loose_layer(&st.box_id)
+                                    && cur.x >= st.data.x
+                                    && cur.x < st.data.x + st.data.width
+                                    && cur.y >= st.data.y
+                                    && cur.y < st.data.y
+                                        + effective_height(&st.data, st.hover_expanded_temp);
+                                if matches!(st.data.active_tab_ref().map(|t| &t.source), Some(BoxSource::Organizer { .. }))
+                                    && !over_other && !inside_self && !st.desktop_spec.auto_arrange
+                                {
+                                    let drag_names = drag_names.unwrap_or_default();
+                                    let drag_keys: HashSet<String> = drag_names
+                                        .iter()
+                                        .map(|n| crate::desktop::logical::key(std::path::Path::new(n)))
+                                        .collect();
+                                    let drag_placements: Vec<(String, [i32; 2])> = st
+                                        .layout_items
+                                        .iter()
+                                        .filter(|row| {
+                                            let p = row.item.path.to_string_lossy();
+                                            drag_names.iter().any(|n| n == p.as_ref())
+                                        })
+                                        .map(|row| {
+                                            (
+                                                row.item.path.to_string_lossy().into_owned(),
+                                                [
+                                                    st.data.x + row.rect.left + dx,
+                                                    st.data.y + row.rect.top - st.scroll_y + dy,
+                                                ],
+                                            )
+                                        })
+                                        .collect();
+                                    if !drag_placements.is_empty() {
+                                        let areas = crate::desktop::host::all_work_areas();
+                                        let mut box_rects: Vec<crate::desktop::host::WorkArea> = st
+                                            .other_boxes
+                                            .iter()
+                                            .filter(|(oid, _, _)| !is_loose_layer(oid))
+                                            .map(|(_, _, orc)| crate::desktop::host::WorkArea {
+                                                left: orc.left,
+                                                top: orc.top,
+                                                right: orc.right,
+                                                bottom: orc.bottom,
+                                            })
+                                            .collect();
+                                        if !is_loose_layer(&st.box_id) {
+                                            box_rects.push(crate::desktop::host::WorkArea {
+                                                left: st.data.x,
+                                                top: st.data.y,
+                                                right: st.data.x + st.data.width,
+                                                bottom: st.data.y
+                                                    + effective_height(&st.data, st.hover_expanded_temp),
+                                            });
+                                        }
+                                        let mut existing: HashMap<String, [i32; 2]> = st
+                                            .all_desktop_positions
+                                            .iter()
+                                            .filter(|(k, _)| !drag_keys.contains(*k))
+                                            .map(|(k, v)| (k.clone(), *v))
+                                            .collect();
+                                        if is_loose_layer(&st.box_id) {
+                                            for r in &st.layout_items {
+                                                let k = crate::desktop::logical::key(&r.item.path);
+                                                if !drag_keys.contains(&k) {
+                                                    existing.entry(k).or_insert([
+                                                        st.data.x + r.rect.left,
+                                                        st.data.y + r.rect.top,
+                                                    ]);
+                                                }
+                                            }
+                                        }
+                                        let resolved = resolve_desktop_drop_placements(
+                                            &drag_placements,
+                                            &areas,
+                                            &box_rects,
+                                            &existing,
+                                            &st.desktop_spec,
+                                        );
+                                        resolved.first().map(|(_, [gx, gy])| {
+                                            (*gx, *gy, st.desktop_spec.cell_w, st.desktop_spec.cell_h)
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
                             }
-                        }
+                        };
                         if is_moved {
+                            if let Some((gx, gy, gw, gh)) = ghost_rect {
+                                update_drag_ghost(gx, gy, gw, gh);
+                            } else {
+                                hide_drag_ghost();
+                            }
                             unsafe {
                                 if let Ok(hc) = LoadCursorW(
                                     None,
@@ -1885,11 +2221,7 @@ unsafe fn handle_box_msg(
                     need_render = true;
                 }
 
-                let content_top = if st.data.tabs.len() > 1 {
-                    TITLE_HEIGHT + TAB_BAR_HEIGHT
-                } else {
-                    TITLE_HEIGHT
-                };
+                let content_top = box_content_top(&st.data);
                 let new_item = if y >= content_top {
                     let vy = y + st.scroll_y;
                     st.layout_items
@@ -1927,6 +2259,11 @@ unsafe fn handle_box_msg(
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            if msg == WM_CAPTURECHANGED && matches!(state_rc.borrow().drag_op, Some(DragOp::DragItems { .. })) {
+                hide_drag_ghost();
+                state_rc.borrow_mut().drag_op = None;
+                return LRESULT(0);
+            }
             if state_rc.borrow().drag_op.is_some() {
                 finish_drag_op(hwnd, state_rc);
             }
@@ -2093,8 +2430,10 @@ unsafe fn handle_box_msg(
                                 }
                                 st.selection_anchor = Some(idx);
                             } else {
-                                st.selected_paths.clear();
-                                st.selected_paths.insert(item_path);
+                                if !st.selected_paths.contains(&item_path) {
+                                    st.selected_paths.clear();
+                                    st.selected_paths.insert(item_path);
+                                }
                                 st.selection_anchor = Some(idx);
                             }
                             if item_name != ".." && !ctrl && !shift {
@@ -2109,13 +2448,14 @@ unsafe fn handle_box_msg(
                                         r.item.name != ".."
                                             && st.selected_paths.contains(&r.item.path)
                                     })
-                                    .map(|r| r.item.name.clone())
+                                    .map(|r| r.item.path.to_string_lossy().into_owned())
                                     .collect();
                                 if !drag_names.is_empty()
                                     && (is_organizer || !st.other_boxes.is_empty())
                                 {
                                     st.drag_op = Some(DragOp::DragItems {
                                         start_cursor: cur,
+                                        cur_cursor: cur,
                                         item_names: drag_names,
                                         is_organizer,
                                         moved: false,
@@ -2166,7 +2506,7 @@ unsafe fn handle_box_msg(
                 if st.btn_rects.iter().any(|(_, rc)| pt_in_rect(rc, x, y)) {
                     return LRESULT(0);
                 }
-                if (RESIZE_BORDER..TITLE_HEIGHT).contains(&y) {
+                if !is_loose_layer(&st.box_id) && (RESIZE_BORDER..TITLE_HEIGHT).contains(&y) {
                     action = Some(AppAction::ToggleCollapse {
                         box_id: st.box_id.clone(),
                     });
@@ -2303,11 +2643,7 @@ unsafe fn handle_box_msg(
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
             {
                 let mut st = state_rc.borrow_mut();
-                let content_top = if st.data.tabs.len() > 1 {
-                    TITLE_HEIGHT + TAB_BAR_HEIGHT
-                } else {
-                    TITLE_HEIGHT
-                };
+                let content_top = box_content_top(&st.data);
                 let h = effective_height(&st.data, st.hover_expanded_temp);
                 let view_h = (h - content_top - 6).max(1);
                 let max_scroll = (st.content_height - view_h).max(0);
@@ -2421,16 +2757,16 @@ fn show_box_context_menu(
                 data.active_tab_ref().map(|t| &t.source),
                 Some(BoxSource::Organizer { .. })
             );
-            if is_organizer {
+            if is_organizer && !is_loose_layer(&data.id) {
                 let out_lbl = if multi {
-                    HSTRING::from(format!("移出到桌面 ({count} 项)"))
+                    HSTRING::from(format!("移出盒子，保留原文件 ({count} 项)"))
                 } else {
-                    HSTRING::from("移出到桌面")
+                    HSTRING::from("移出盒子，保留原文件")
                 };
                 let _ = AppendMenuW(menu, MF_STRING, 8, PCWSTR(out_lbl.as_ptr()));
             }
 
-            if !multi {
+            if !multi && !selected_items[0].is_virtual {
                 let _ = AppendMenuW(menu, MF_STRING, 4, w!("重命名"));
             }
             let copy_lbl = if multi {
@@ -2445,7 +2781,9 @@ fn show_box_context_menu(
             } else {
                 HSTRING::from("删除到回收站")
             };
-            let _ = AppendMenuW(menu, MF_STRING, 6, PCWSTR(del_lbl.as_ptr()));
+            if !selected_items.iter().any(|item| item.is_virtual) {
+                let _ = AppendMenuW(menu, MF_STRING, 6, PCWSTR(del_lbl.as_ptr()));
+            }
             if !multi {
                 let _ = AppendMenuW(menu, MF_STRING, 7, w!("属性"));
             }
@@ -2464,7 +2802,10 @@ fn show_box_context_menu(
             let id = cmd.0 as usize;
             if let Some((_, target_box_id)) = move_targets.into_iter().find(|(cid, _)| *cid == id) {
                 disp.dispatch(AppAction::MoveItemsToBox {
-                    item_names: selected_items.into_iter().map(|it| it.name).collect(),
+                    item_names: selected_items
+                        .into_iter()
+                        .map(|it| it.path.to_string_lossy().into_owned())
+                        .collect(),
                     target_box_id,
                 });
                 return;
@@ -2491,6 +2832,9 @@ fn show_box_context_menu(
         return;
     }
 
+    if is_loose_layer(&data.id) {
+        return;
+    }
     // Box management menu
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };

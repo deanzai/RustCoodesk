@@ -160,8 +160,7 @@ pub enum AppAction {
         target_box_id: String,
     },
     MoveItemsToDesktop {
-        box_id: Option<String>,
-        item_names: Vec<String>,
+        placements: Vec<(String, [i32; 2])>,
     },
     ClearDesktopPinnedWhitelist,
     NewFolderInBox {

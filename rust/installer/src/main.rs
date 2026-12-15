@@ -123,26 +123,28 @@ fn user_desktop_dir() -> Option<PathBuf> {
         .map(|p| PathBuf::from(p).join("Desktop"))
 }
 
-fn stop_running_instances() {
-    // Ask controller window to shut down gracefully first so NativeIconsRestoreGuard runs cleanly.
-    // SAFETY: Read-only FindWindowW followed by asynchronous WM_CLOSE.
+fn stop_running_instances() -> Result<(), String> {
+    use windows::Win32::{
+        Foundation::{CloseHandle, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+        UI::WindowsAndMessaging::GetWindowThreadProcessId,
+    };
+    // Wait for the real controller, including any legacy restoration and UAC dialog.
     unsafe {
         if let Ok(hwnd) = FindWindowW(w!("RustCoodeskControllerWnd"), PCWSTR::null()) {
-            if !hwnd.0.is_null() {
-                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-                std::thread::sleep(std::time::Duration::from_millis(450));
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let handle = OpenProcess(PROCESS_SYNCHRONIZE, false, pid).map_err(|e| e.to_string())?;
+            let sent = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            let exited = sent.is_ok() && WaitForSingleObject(handle, 60000) == WAIT_OBJECT_0;
+            let _ = CloseHandle(handle);
+            if !exited {
+                return Err("请等待桌面程序正常退出及旧文件归位后重试。".into());
             }
+            std::thread::sleep(std::time::Duration::from_millis(300));
         }
     }
-    let _ = Command::new("taskkill")
-        .args(["/F", "/IM", APP_EXE_NAME])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    let _ = Command::new("taskkill")
-        .args(["/F", "/IM", "rust_coodesk.exe"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    Ok(())
 }
 
 fn create_shortcut(
@@ -280,7 +282,7 @@ fn perform_install(opts: &InstallOptions) -> Result<PathBuf, String> {
         return Err("安装目录不能为空".to_string());
     }
     if opts.register_system {
-        stop_running_instances();
+        stop_running_instances()?;
     }
     fs::create_dir_all(&opts.install_dir).map_err(|e| format!("无法创建安装目录: {e}"))?;
 
@@ -343,58 +345,34 @@ fn perform_install(opts: &InstallOptions) -> Result<PathBuf, String> {
     Ok(target_exe)
 }
 
-fn restore_cabinet_before_uninstall(install_dir: &Path) {
-    let cab_root = default_install_dir().join("Cabinet");
-    let app_exe = install_dir.join(APP_EXE_NAME);
-    if cab_root.is_dir() && app_exe.is_file() {
-        let _ = Command::new(&app_exe)
+fn restore_cabinet_before_uninstall(install_dir: &Path) -> Result<(), String> {
+    let root = default_install_dir().join("Cabinet");
+    let remaining = || {
+        ["User", "Public"].iter().any(|scope| {
+            let dir = root.join(scope);
+            dir.exists()
+                && fs::read_dir(dir)
+                    .map(|mut it| it.next().is_some())
+                    .unwrap_or(true)
+        })
+    };
+    if remaining() {
+        let status = Command::new(install_dir.join(APP_EXE_NAME))
             .arg("--restore-cabinet")
             .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
-
-    // Fallback: ensure any remaining user-scope stowed items are returned directly to Desktop.
-    let cab_user = cab_root.join("User");
-    if cab_user.is_dir() {
-        if let Some(desk) = user_desktop_dir() {
-            if let Ok(rd) = fs::read_dir(&cab_user) {
-                for entry in rd.flatten() {
-                    let src = entry.path();
-                    let name = entry.file_name();
-                    let mut dst = desk.join(&name);
-                    if dst.exists() {
-                        let name_str = name.to_string_lossy();
-                        let p = Path::new(name_str.as_ref());
-                        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(&name_str);
-                        let ext = p.extension().and_then(|s| s.to_str());
-                        for idx in 2..10_000 {
-                            let cand = match ext {
-                                Some(e) if !name_str.starts_with('.') => {
-                                    format!("{stem} ({idx}).{e}")
-                                }
-                                _ => format!("{name_str} ({idx})"),
-                            };
-                            let cpath = desk.join(cand);
-                            if !cpath.exists() {
-                                dst = cpath;
-                                break;
-                            }
-                        }
-                    }
-                    let _ = fs::rename(&src, &dst);
-                }
-            }
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() || remaining() {
+            return Err("旧版收纳文件尚未全部归位，已暂停卸载。".into());
         }
-        let _ = fs::remove_dir(&cab_user);
     }
-    let _ = fs::remove_dir(cab_root.join("Public"));
-    let _ = fs::remove_dir(&cab_root);
+    Ok(())
 }
 
 fn perform_uninstall(install_dir: &Path, clean_system_entries: bool) -> Result<(), String> {
     if clean_system_entries {
-        stop_running_instances();
-        restore_cabinet_before_uninstall(install_dir);
+        stop_running_instances()?;
+        restore_cabinet_before_uninstall(install_dir)?;
         set_autostart_registry(install_dir, false);
         let sub = HSTRING::from(UNINSTALL_REG_KEY);
         // SAFETY: Removes the HKCU Uninstall entry written by the installer.

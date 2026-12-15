@@ -161,45 +161,49 @@ pub(crate) fn read_dir_items(dir: &Path, include_parent_entry: bool) -> Vec<Desk
 
     for entry in rd.flatten() {
         let path = entry.path();
-        let file_name = entry.file_name().to_string_lossy().to_string();
-        if file_name.eq_ignore_ascii_case("desktop.ini") {
-            continue;
+        if let Some(item) = item_at(path) {
+            items.push(item);
         }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let is_dir = meta.is_dir();
-        let is_hidden = is_path_hidden(&meta);
-        let lower = file_name.to_ascii_lowercase();
-        let is_shortcut = !is_dir && (lower.ends_with(".lnk") || lower.ends_with(".url"));
-        let modified = meta.modified().ok().map(DateTime::<Local>::from);
-
-        let display_name = if is_shortcut {
-            Path::new(&file_name)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&file_name)
-                .to_string()
-        } else {
-            file_name.clone()
-        };
-
-        let item_type = query_shell_type_name(&path, is_dir);
-
-        items.push(DesktopItem {
-            name: file_name,
-            display_name,
-            path,
-            is_dir,
-            is_hidden,
-            is_shortcut,
-            is_virtual: false,
-            size: if is_dir { 0 } else { meta.len() },
-            modified,
-            item_type,
-        });
     }
     items
+}
+
+pub(crate) fn item_at(path: PathBuf) -> Option<DesktopItem> {
+    let file_name = path.file_name()?.to_string_lossy().to_string();
+    if file_name.eq_ignore_ascii_case("desktop.ini") {
+        return None;
+    }
+    let meta = path.metadata().ok()?;
+    let is_dir = meta.is_dir();
+    let is_hidden = is_path_hidden(&meta);
+    let lower = file_name.to_ascii_lowercase();
+    let is_shortcut = !is_dir && (lower.ends_with(".lnk") || lower.ends_with(".url"));
+    let modified = meta.modified().ok().map(DateTime::<Local>::from);
+
+    let display_name = if is_shortcut {
+        Path::new(&file_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&file_name)
+            .to_string()
+    } else {
+        file_name.clone()
+    };
+
+    let item_type = query_shell_type_name(&path, is_dir);
+
+    Some(DesktopItem {
+        name: file_name,
+        display_name,
+        path,
+        is_dir,
+        is_hidden,
+        is_shortcut,
+        is_virtual: false,
+        size: if is_dir { 0 } else { meta.len() },
+        modified,
+        item_type,
+    })
 }
 
 fn is_path_hidden(meta: &fs::Metadata) -> bool {

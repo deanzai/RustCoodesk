@@ -503,6 +503,51 @@ pub fn decide_z_order_placement(has_normal_apps: bool, has_desktop_host: bool) -
     }
 }
 
+use std::cell::Cell;
+
+thread_local! {
+    static IN_HOST_ZORDER_SYNC: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Returns `true` when `host.rs` itself is executing a verified Z-order placement,
+/// so `WM_WINDOWPOSCHANGING` must not rewrite our explicit `HWND_BOTTOM` call.
+pub fn is_in_host_zorder_sync() -> bool {
+    IN_HOST_ZORDER_SYNC.with(Cell::get)
+}
+
+fn with_host_zorder_sync<R>(f: impl FnOnce() -> R) -> R {
+    IN_HOST_ZORDER_SYNC.with(|flag| {
+        let prev = flag.replace(true);
+        let res = f();
+        flag.set(prev);
+        res
+    })
+}
+
+fn is_window_behind_desktop(hwnd: HWND) -> bool {
+    let handles = find_desktop_handles(false);
+    let mut seen_desktop = false;
+    // SAFETY: Read-only top-level Z-order scan bounded by 2048 steps.
+    unsafe {
+        let mut cur = GetTopWindow(None).unwrap_or_default();
+        let mut steps = 0usize;
+        while !cur.0.is_null() && steps < 2048 {
+            steps += 1;
+            if cur == hwnd {
+                return seen_desktop;
+            }
+            let is_desktop_host = ((!handles.worker_w.0.is_null() && cur == handles.worker_w)
+                || (!handles.progman.0.is_null() && cur == handles.progman))
+                && IsWindowVisible(cur).as_bool();
+            if is_desktop_host {
+                seen_desktop = true;
+            }
+            cur = GetWindow(cur, GW_HWNDNEXT).unwrap_or_default();
+        }
+    }
+    false
+}
+
 struct DesktopZAnchor {
     candidates_above_desktop: Vec<HWND>,
     desktop_prev_window: Option<HWND>,
@@ -540,7 +585,7 @@ fn scan_desktop_z_anchor(box_hwnds: &[HWND]) -> DesktopZAnchor {
                     if first_desktop.is_none() {
                         first_desktop = Some(cur);
                     }
-                } else if is_visible_normal_app_window(cur) {
+                } else if first_desktop.is_none() && is_visible_normal_app_window(cur) {
                     if seen_any_box {
                         seen_box_above_app = true;
                     }
@@ -583,8 +628,8 @@ fn scan_desktop_z_anchor(box_hwnds: &[HWND]) -> DesktopZAnchor {
     }
 }
 
-/// Inserts `hwnd` below the lowest reachable normal application window (or immediately above desktop
-/// wallpaper when no apps are open), never falling back to `HWND_TOP` while normal apps exist.
+/// Inserts `hwnd` below all normal application windows (including elevated/UWP apps)
+/// while keeping it above the desktop wallpaper (`Progman`/`WorkerW`).
 unsafe fn set_window_below_candidates(
     hwnd: HWND,
     anchor: &DesktopZAnchor,
@@ -593,19 +638,31 @@ unsafe fn set_window_below_candidates(
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | extra_flags;
     // SAFETY: Caller verified `hwnd` is a valid window handle.
     unsafe {
-        match anchor.placement {
+        with_host_zorder_sync(|| match anchor.placement {
             ZOrderPlacement::BelowNormalApps => {
-                for &cand in anchor.candidates_above_desktop.iter().rev() {
-                    if cand != hwnd && SetWindowPos(hwnd, cand, 0, 0, 0, 0, flags).is_ok() {
-                        return;
-                    }
-                }
-                if let Some(prev) = anchor.desktop_prev_window {
-                    if prev != hwnd && SetWindowPos(hwnd, prev, 0, 0, 0, 0, flags).is_ok() {
-                        return;
-                    }
-                }
+                // First push cleanly to HWND_BOTTOM: unlike inserting after an elevated/UIPI
+                // or protected UWP window, HWND_BOTTOM reliably places the box below every app.
                 let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
+                if !is_window_behind_desktop(hwnd) {
+                    return;
+                }
+                // Only if HWND_BOTTOM landed behind Progman/WorkerW, pull directly above desktop.
+                if let Some(prev) = anchor.desktop_prev_window {
+                    if prev != hwnd
+                        && SetWindowPos(hwnd, prev, 0, 0, 0, 0, flags).is_ok()
+                        && !is_window_behind_desktop(hwnd)
+                    {
+                        return;
+                    }
+                }
+                for &cand in anchor.candidates_above_desktop.iter().rev() {
+                    if cand != hwnd
+                        && SetWindowPos(hwnd, cand, 0, 0, 0, 0, flags).is_ok()
+                        && !is_window_behind_desktop(hwnd)
+                    {
+                        return;
+                    }
+                }
             }
             ZOrderPlacement::AboveEmptyDesktop => {
                 if let Some(prev) = anchor.desktop_prev_window {
@@ -618,7 +675,7 @@ unsafe fn set_window_below_candidates(
             ZOrderPlacement::Bottom => {
                 let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
             }
-        }
+        });
     }
 }
 
