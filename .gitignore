@@ -2,6 +2,7 @@
 /target/
 **/target/
 /dist/
+/RustCoodesk-v*-win64-portable.zip
 *.exe
 *.dll
 *.pdb

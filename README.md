@@ -4,6 +4,8 @@
 
 ## 核心功能
 
+当前版本的整理盒子会移动文件到 Cabinet。保留原路径的方案已完成隔离实验，详见[桌面图标过滤验证与迁移设计](docs/desktop-view-filtering.md)。
+
 - **零注入桌面宿主与稳固桌面层级**：
   - 通过只读句柄探测定位 `Progman` / `WorkerW` / `SHELLDLL_DefView` / `SysListView32`，彻底告别因 `SetWindowsHookExW(WH_GETMESSAGE)` 注入 `explorer.exe` 导致的闪退；
   - 动态锚定多候选窗口 Z 序并采用原子无激活显示（`SWP_NOACTIVATE | SWP_SHOWWINDOW`），保证盒子始终紧贴桌面壁纸正上方、正常应用窗口下方，既不掉入壁纸背面也不会顶到其他应用前方；托盘支持开关切换 **“置顶查看桌面盒子 (Alt+D)”**。
