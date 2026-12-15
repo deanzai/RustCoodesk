@@ -43,6 +43,7 @@ const ID_CB_AUTO_TAB: usize = 4103;
 const ID_CB_INTERNAL_FOLDER: usize = 4104;
 const ID_CB_DCLICK_HIDE: usize = 4105;
 const ID_CB_SHOW_BOXES: usize = 4106;
+const ID_CB_FORCE_SHOW_ICONS: usize = 4107;
 
 // Rules tab
 const ID_CB_ORG_REARRANGE: usize = 4201;
@@ -62,6 +63,10 @@ const ID_BTN_RULE_DOWN: usize = 4214;
 const ID_BTN_RULE_RESET: usize = 4215;
 const ID_BTN_RULE_IMPORT_LEGACY: usize = 4216;
 const ID_BTN_CLEAR_PINNED: usize = 4217;
+const ID_CB_ORG_RENAME: usize = 4218;
+const ID_CB_ORG_FOLDER_LNK: usize = 4219;
+const ID_BTN_RULE_EXPORT: usize = 4220;
+const ID_BTN_RULE_IMPORT: usize = 4221;
 
 // Box theme tab
 const ID_SL_BOX_ALPHA: usize = 4301;
@@ -73,11 +78,17 @@ const ID_CB_CAPTION: usize = 4306;
 const ID_ED_BK_IMAGE: usize = 4307;
 const ID_BTN_BK_BROWSE: usize = 4308;
 const ID_BTN_THEME_RESET: usize = 4309;
+const ID_ED_CORNER_RADIUS: usize = 4310;
+const ID_CB_TITLE_ALIGNED: usize = 4311;
+const ID_CB_SHOW_FOLDER_ICON: usize = 4312;
+const ID_CB_SEL_LIGHT: usize = 4313;
 
 // Icon theme tab
 const ID_ED_ICON_FONT_SZ: usize = 4401;
 const ID_CB_LNK_ARROW: usize = 4402;
 const ID_CB_ONLY_ICON: usize = 4403;
+const ID_ED_ICON_SPACING_X: usize = 4404;
+const ID_ED_ICON_SPACING_Y: usize = 4405;
 
 // Layout tab
 const ID_BTN_EXPORT: usize = 4501;
@@ -88,17 +99,25 @@ const ID_BTN_BACKUP_NOW: usize = 4505;
 const ID_BTN_LAYOUT_APPLY: usize = 4506;
 const ID_BTN_LAYOUT_DEL: usize = 4507;
 const ID_BTN_COODESK_FILE: usize = 4508;
+const ID_ED_BACKUP_DAYS: usize = 4509;
 
 // QuickBox tab
 const ID_CB_QUICK_EN: usize = 4601;
 const ID_CB_QUICK_DALT: usize = 4602;
 const ID_CB_QUICK_TOP: usize = 4603;
 const ID_CB_QUICK_FOCUS: usize = 4604;
+const ID_ED_QUICK_HOTKEY: usize = 4605;
+const ID_CB_QUICK_BLUR: usize = 4606;
 
 // Advanced & About tab
 const ID_CB_ANIM: usize = 4701;
 const ID_CB_DISPLAY_CHG: usize = 4702;
 const ID_BTN_OPEN_LOGS: usize = 4703;
+const ID_ED_PEEK_HOTKEY: usize = 4704;
+const ID_ED_ORG_HOTKEY: usize = 4705;
+const ID_CB_BOX_BLUR: usize = 4706;
+const ID_SL_BLUR_DEGREE: usize = 4707;
+const ID_CB_SHOW_TEXT_BOX: usize = 4708;
 
 const LBN_SELCHANGE: u32 = 1;
 const BST_CHECKED_VAL: usize = 1;
@@ -458,6 +477,18 @@ fn build_ui(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
         ID_CB_SHOW_BOXES,
         font,
     ));
+    tabs[0].push(make_ctrl(
+        hwnd,
+        w!("BUTTON"),
+        "启动时强制显示桌面图标",
+        BS_AUTOCHECKBOX as u32,
+        px,
+        260,
+        360,
+        24,
+        ID_CB_FORCE_SHOW_ICONS,
+        font,
+    ));
 
     // Tab 1: Rules
     tabs[1].push(make_ctrl(
@@ -510,13 +541,37 @@ fn build_ui(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
     ));
     tabs[1].push(make_ctrl(
         hwnd,
+        w!("BUTTON"),
+        "文件重命名时重新整理",
+        BS_AUTOCHECKBOX as u32,
+        px,
+        78,
+        240,
+        24,
+        ID_CB_ORG_RENAME,
+        font,
+    ));
+    tabs[1].push(make_ctrl(
+        hwnd,
+        w!("BUTTON"),
+        "将文件夹快捷方式视为文件夹",
+        BS_AUTOCHECKBOX as u32,
+        px + 250,
+        78,
+        260,
+        24,
+        ID_CB_ORG_FOLDER_LNK,
+        font,
+    ));
+    tabs[1].push(make_ctrl(
+        hwnd,
         w!("LISTBOX"),
         "",
         WS_BORDER.0 | (LBS_NOTIFY as u32) | WS_VSCROLL.0,
         px,
-        84,
+        108,
         520,
-        146,
+        122,
         ID_LB_RULES,
         font,
     ));
@@ -712,6 +767,30 @@ fn build_ui(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
         ID_BTN_CLEAR_PINNED,
         font,
     ));
+    tabs[1].push(make_ctrl(
+        hwnd,
+        w!("BUTTON"),
+        "导出规则...",
+        BS_PUSHBUTTON as u32,
+        px,
+        392,
+        110,
+        28,
+        ID_BTN_RULE_EXPORT,
+        font,
+    ));
+    tabs[1].push(make_ctrl(
+        hwnd,
+        w!("BUTTON"),
+        "导入规则...",
+        BS_PUSHBUTTON as u32,
+        px + 120,
+        392,
+        110,
+        28,
+        ID_BTN_RULE_IMPORT,
+        font,
+    ));
 
     // Tab 2: Box Theme
     tabs[2].push(make_ctrl(
@@ -809,9 +888,33 @@ fn build_ui(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
         BS_AUTOCHECKBOX as u32,
         px + 210,
         142,
-        200,
+        130,
         24,
         ID_CB_ROUND,
+        font,
+    ));
+    tabs[2].push(make_ctrl(
+        hwnd,
+        w!("STATIC"),
+        "圆角(px):",
+        0,
+        px + 346,
+        145,
+        64,
+        22,
+        0,
+        font,
+    ));
+    tabs[2].push(make_ctrl(
+        hwnd,
+        w!("EDIT"),
+        "",
+        WS_BORDER.0 | ES_AUTOHSCROLL as u32,
+        px + 412,
+        142,
+        54,
+        24,
+        ID_ED_CORNER_RADIUS,
         font,
     ));
     tabs[2].push(make_ctrl(
@@ -821,9 +924,45 @@ fn build_ui(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
         BS_AUTOCHECKBOX as u32,
         px,
         176,
-        200,
+        160,
         24,
         ID_CB_CAPTION,
+        font,
+    ));
+    tabs[2].push(make_ctrl(
+        hwnd,
+        w!("BUTTON"),
+        "盒子标题与标签保持一致",
+        BS_AUTOCHECKBOX as u32,
+        px + 180,
+        176,
+        240,
+        24,
+        ID_CB_TITLE_ALIGNED,
+        font,
+    ));
+    tabs[2].push(make_ctrl(
+        hwnd,
+        w!("BUTTON"),
+        "映射盒子标题栏显示文件夹图标",
+        BS_AUTOCHECKBOX as u32,
+        px,
+        210,
+        240,
+        24,
+        ID_CB_SHOW_FOLDER_ICON,
+        font,
+    ));
+    tabs[2].push(make_ctrl(
+        hwnd,
+        w!("BUTTON"),
+        "鼠标选中区域用浅色背景",
+        BS_AUTOCHECKBOX as u32,
+        px + 250,
+        210,
+        230,
+        24,
+        ID_CB_SEL_LIGHT,
         font,
     ));
     tabs[2].push(make_ctrl(
@@ -832,7 +971,7 @@ fn build_ui(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
         "背景图片:",
         0,
         px,
-        220,
+        252,
         80,
         22,
         0,
@@ -844,7 +983,7 @@ fn build_ui(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
         "",
         WS_BORDER.0 | ES_AUTOHSCROLL as u32,
         px + 84,
-        216,
+        248,
         330,
         26,
         ID_ED_BK_IMAGE,
@@ -856,7 +995,7 @@ fn build_ui(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
         "浏览...",
         BS_PUSHBUTTON as u32,
         px + 424,
-        216,
+        248,
         80,
         26,
         ID_BTN_BK_BROWSE,
@@ -912,6 +1051,54 @@ fn build_ui(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
         ID_CB_ONLY_ICON,
         font,
     ));
+    tabs[3].push(make_ctrl(
+        hwnd,
+        w!("STATIC"),
+        "图标横向间距 (px):",
+        0,
+        px,
+        144,
+        150,
+        22,
+        0,
+        font,
+    ));
+    tabs[3].push(make_ctrl(
+        hwnd,
+        w!("EDIT"),
+        "",
+        WS_BORDER.0 | ES_AUTOHSCROLL as u32,
+        px + 156,
+        140,
+        70,
+        26,
+        ID_ED_ICON_SPACING_X,
+        font,
+    ));
+    tabs[3].push(make_ctrl(
+        hwnd,
+        w!("STATIC"),
+        "图标纵向间距 (px):",
+        0,
+        px + 250,
+        144,
+        150,
+        22,
+        0,
+        font,
+    ));
+    tabs[3].push(make_ctrl(
+        hwnd,
+        w!("EDIT"),
+        "",
+        WS_BORDER.0 | ES_AUTOHSCROLL as u32,
+        px + 406,
+        140,
+        70,
+        26,
+        ID_ED_ICON_SPACING_Y,
+        font,
+    ));
 
     // Tab 4: Layout Backup
     tabs[4].push(make_ctrl(
@@ -953,13 +1140,37 @@ fn build_ui(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
     tabs[4].push(make_ctrl(
         hwnd,
         w!("BUTTON"),
-        "每天自动备份布局（最多保留7天）",
+        "每天自动备份布局，最多保留",
         BS_AUTOCHECKBOX as u32,
         px,
         60,
-        360,
+        220,
         24,
         ID_CB_DAILY_BACKUP,
+        font,
+    ));
+    tabs[4].push(make_ctrl(
+        hwnd,
+        w!("EDIT"),
+        "",
+        WS_BORDER.0 | ES_AUTOHSCROLL as u32,
+        px + 224,
+        60,
+        46,
+        24,
+        ID_ED_BACKUP_DAYS,
+        font,
+    ));
+    tabs[4].push(make_ctrl(
+        hwnd,
+        w!("STATIC"),
+        "天",
+        0,
+        px + 276,
+        63,
+        30,
+        22,
+        0,
         font,
     ));
     tabs[4].push(make_ctrl(
@@ -1062,28 +1273,157 @@ fn build_ui(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
     ));
     tabs[5].push(make_ctrl(
         hwnd,
+        w!("BUTTON"),
+        "开启毛玻璃背景效果",
+        BS_AUTOCHECKBOX as u32,
+        px,
+        166,
+        320,
+        24,
+        ID_CB_QUICK_BLUR,
+        font,
+    ));
+    tabs[5].push(make_ctrl(
+        hwnd,
         w!("STATIC"),
-        "默认全局快捷键: Alt + Space",
+        "全局快捷键 (如 Alt+Space):",
         0,
         px,
-        174,
-        360,
+        208,
+        180,
         22,
         0,
+        font,
+    ));
+    tabs[5].push(make_ctrl(
+        hwnd,
+        w!("EDIT"),
+        "",
+        WS_BORDER.0 | ES_AUTOHSCROLL as u32,
+        px + 186,
+        204,
+        160,
+        26,
+        ID_ED_QUICK_HOTKEY,
         font,
     ));
 
     // Tab 6: Advanced & About
     tabs[6].push(make_ctrl(
         hwnd,
+        w!("STATIC"),
+        "置顶桌面快捷键:",
+        0,
+        px,
+        24,
+        126,
+        22,
+        0,
+        font,
+    ));
+    tabs[6].push(make_ctrl(
+        hwnd,
+        w!("EDIT"),
+        "",
+        WS_BORDER.0 | ES_AUTOHSCROLL as u32,
+        px + 130,
+        20,
+        120,
+        26,
+        ID_ED_PEEK_HOTKEY,
+        font,
+    ));
+    tabs[6].push(make_ctrl(
+        hwnd,
+        w!("STATIC"),
+        "整理桌面快捷键:",
+        0,
+        px + 266,
+        24,
+        126,
+        22,
+        0,
+        font,
+    ));
+    tabs[6].push(make_ctrl(
+        hwnd,
+        w!("EDIT"),
+        "",
+        WS_BORDER.0 | ES_AUTOHSCROLL as u32,
+        px + 396,
+        20,
+        120,
+        26,
+        ID_ED_ORG_HOTKEY,
+        font,
+    ));
+    tabs[6].push(make_ctrl(
+        hwnd,
+        w!("BUTTON"),
+        "开启盒子毛玻璃背景效果",
+        BS_AUTOCHECKBOX as u32,
+        px,
+        58,
+        220,
+        24,
+        ID_CB_BOX_BLUR,
+        font,
+    ));
+    tabs[6].push(make_ctrl(
+        hwnd,
+        w!("STATIC"),
+        "模糊度:",
+        0,
+        px + 230,
+        61,
+        56,
+        22,
+        0,
+        font,
+    ));
+    let sl_blur = make_ctrl(
+        hwnd,
+        TRACKBAR_CLASSW,
+        "",
+        0,
+        px + 290,
+        56,
+        190,
+        28,
+        ID_SL_BLUR_DEGREE,
+        font,
+    );
+    unsafe {
+        let _ = SendMessageW(
+            sl_blur,
+            TBM_SETRANGE,
+            WPARAM(1),
+            LPARAM((100 << 16) as isize),
+        );
+    }
+    tabs[6].push(sl_blur);
+    tabs[6].push(make_ctrl(
+        hwnd,
         w!("BUTTON"),
         "开启盒子动画与平滑过渡",
         BS_AUTOCHECKBOX as u32,
         px,
-        24,
-        320,
+        94,
+        240,
         24,
         ID_CB_ANIM,
+        font,
+    ));
+    tabs[6].push(make_ctrl(
+        hwnd,
+        w!("BUTTON"),
+        "显示文本盒子菜单入口",
+        BS_AUTOCHECKBOX as u32,
+        px + 250,
+        94,
+        240,
+        24,
+        ID_CB_SHOW_TEXT_BOX,
         font,
     ));
     tabs[6].push(make_ctrl(
@@ -1092,7 +1432,7 @@ fn build_ui(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
         "分辨率变化时自动重排盒子避免越界",
         BS_AUTOCHECKBOX as u32,
         px,
-        60,
+        128,
         380,
         24,
         ID_CB_DISPLAY_CHG,
@@ -1101,23 +1441,11 @@ fn build_ui(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
     tabs[6].push(make_ctrl(
         hwnd,
         w!("STATIC"),
-        "全局热键: 置顶桌面 Alt+D | 一键整理 Ctrl+Alt+O",
+        "RustCoodesk v0.2.0 (对标 Coodesker 2.2.2.6) - 纯 Rust 原生 Win32 重写版\n支持文本待办与定时提醒、映射前进/后退导航、打开次数排序、毛玻璃主题与自定义热键。",
         0,
         px,
-        102,
-        460,
-        22,
-        0,
-        font,
-    ));
-    tabs[6].push(make_ctrl(
-        hwnd,
-        w!("STATIC"),
-        "RustCoodesk v0.1.0 - 纯 Rust 原生 Win32 重写版\n已彻底移除 explorer.exe DLL 注入与 C++ 裸指针渲染，解决 Windows 11 闪退问题。",
-        0,
-        px,
-        148,
-        510,
+        166,
+        516,
         52,
         0,
         font,
@@ -1128,7 +1456,7 @@ fn build_ui(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
         "打开运行日志目录",
         BS_PUSHBUTTON as u32,
         px,
-        214,
+        226,
         150,
         30,
         ID_BTN_OPEN_LOGS,
@@ -1141,7 +1469,7 @@ fn build_ui(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
         &log_dir_str,
         0,
         px,
-        254,
+        266,
         510,
         36,
         0,
@@ -1221,6 +1549,11 @@ fn sync_controls_from_cfg(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
     );
     set_check(hwnd, ID_CB_DCLICK_HIDE, cfg.general.double_click_hide_icons);
     set_check(hwnd, ID_CB_SHOW_BOXES, cfg.general.show_boxes);
+    set_check(
+        hwnd,
+        ID_CB_FORCE_SHOW_ICONS,
+        cfg.general.force_show_desktop_icons_on_startup,
+    );
 
     set_check(
         hwnd,
@@ -1234,6 +1567,12 @@ fn sync_controls_from_cfg(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
         cfg.organize.auto_arrange_on_startup,
     );
     set_check(hwnd, ID_CB_ORG_REALTIME, cfg.organize.realtime_arrange);
+    set_check(hwnd, ID_CB_ORG_RENAME, cfg.organize.reorganize_on_rename);
+    set_check(
+        hwnd,
+        ID_CB_ORG_FOLDER_LNK,
+        cfg.organize.treat_folder_link_as_folder,
+    );
 
     refresh_rules_listbox(hwnd, &cfg.categories, sel_rule);
     set_text(
@@ -1259,7 +1598,19 @@ fn sync_controls_from_cfg(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
     set_check(hwnd, ID_CB_HOVER_FULL, cfg.theme.hover_full_visible);
     set_check(hwnd, ID_CB_BORDER, cfg.theme.show_border);
     set_check(hwnd, ID_CB_ROUND, cfg.theme.round_corner);
+    set_text(
+        hwnd,
+        ID_ED_CORNER_RADIUS,
+        &cfg.theme.corner_radius.to_string(),
+    );
     set_check(hwnd, ID_CB_CAPTION, cfg.theme.show_caption);
+    set_check(
+        hwnd,
+        ID_CB_TITLE_ALIGNED,
+        cfg.theme.title_aligned_with_label,
+    );
+    set_check(hwnd, ID_CB_SHOW_FOLDER_ICON, cfg.theme.show_folder_icon);
+    set_check(hwnd, ID_CB_SEL_LIGHT, cfg.theme.selection_light_theme);
     set_text(hwnd, ID_ED_BK_IMAGE, &cfg.theme.bk_image);
 
     set_text(
@@ -1269,8 +1620,23 @@ fn sync_controls_from_cfg(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
     );
     set_check(hwnd, ID_CB_LNK_ARROW, cfg.theme.show_lnk_arrow);
     set_check(hwnd, ID_CB_ONLY_ICON, cfg.theme.only_icon);
+    set_text(
+        hwnd,
+        ID_ED_ICON_SPACING_X,
+        &cfg.theme.icon_spacing_x.to_string(),
+    );
+    set_text(
+        hwnd,
+        ID_ED_ICON_SPACING_Y,
+        &cfg.theme.icon_spacing_y.to_string(),
+    );
 
     set_check(hwnd, ID_CB_DAILY_BACKUP, cfg.layout.daily_auto_backup);
+    set_text(
+        hwnd,
+        ID_ED_BACKUP_DAYS,
+        &cfg.layout.backup_keep_days.to_string(),
+    );
     let lb_lay = ctrl_hwnd(hwnd, ID_LB_LAYOUTS);
     unsafe {
         let _ = SendMessageW(lb_lay, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
@@ -1300,8 +1666,23 @@ fn sync_controls_from_cfg(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
         ID_CB_QUICK_FOCUS,
         cfg.quick_box.auto_hide_on_focus_loss,
     );
+    set_check(hwnd, ID_CB_QUICK_BLUR, cfg.quick_box.blur);
+    set_text(hwnd, ID_ED_QUICK_HOTKEY, &cfg.quick_box.hotkey);
 
+    set_text(hwnd, ID_ED_PEEK_HOTKEY, &cfg.advanced.peek_hotkey);
+    set_text(hwnd, ID_ED_ORG_HOTKEY, &cfg.advanced.organize_hotkey);
+    set_check(hwnd, ID_CB_BOX_BLUR, cfg.advanced.box_blur);
+    unsafe {
+        let sl_b = ctrl_hwnd(hwnd, ID_SL_BLUR_DEGREE);
+        let _ = SendMessageW(
+            sl_b,
+            TBM_SETPOS,
+            WPARAM(1),
+            LPARAM(cfg.advanced.blur_degree as isize),
+        );
+    }
     set_check(hwnd, ID_CB_ANIM, cfg.advanced.box_animation);
+    set_check(hwnd, ID_CB_SHOW_TEXT_BOX, cfg.advanced.show_text_box_entry);
     set_check(hwnd, ID_CB_DISPLAY_CHG, cfg.advanced.handle_display_change);
 }
 
@@ -1340,11 +1721,14 @@ fn read_controls_into_cfg(hwnd: HWND, cfg: &mut AppConfig) {
     cfg.general.open_internal_folder_in_mapbox = get_check(hwnd, ID_CB_INTERNAL_FOLDER);
     cfg.general.double_click_hide_icons = get_check(hwnd, ID_CB_DCLICK_HIDE);
     cfg.general.show_boxes = get_check(hwnd, ID_CB_SHOW_BOXES);
+    cfg.general.force_show_desktop_icons_on_startup = get_check(hwnd, ID_CB_FORCE_SHOW_ICONS);
 
     cfg.organize.rearrange_after_organize = get_check(hwnd, ID_CB_ORG_REARRANGE);
     cfg.organize.organize_hidden_files = get_check(hwnd, ID_CB_ORG_HIDDEN);
     cfg.organize.auto_arrange_on_startup = get_check(hwnd, ID_CB_ORG_STARTUP);
     cfg.organize.realtime_arrange = get_check(hwnd, ID_CB_ORG_REALTIME);
+    cfg.organize.reorganize_on_rename = get_check(hwnd, ID_CB_ORG_RENAME);
+    cfg.organize.treat_folder_link_as_folder = get_check(hwnd, ID_CB_ORG_FOLDER_LNK);
 
     let alpha_pos = unsafe {
         let sl = ctrl_hwnd(hwnd, ID_SL_BOX_ALPHA);
@@ -1358,7 +1742,13 @@ fn read_controls_into_cfg(hwnd: HWND, cfg: &mut AppConfig) {
     cfg.theme.hover_full_visible = get_check(hwnd, ID_CB_HOVER_FULL);
     cfg.theme.show_border = get_check(hwnd, ID_CB_BORDER);
     cfg.theme.round_corner = get_check(hwnd, ID_CB_ROUND);
+    if let Ok(r) = get_text(hwnd, ID_ED_CORNER_RADIUS).trim().parse::<i32>() {
+        cfg.theme.corner_radius = r.clamp(0, 28);
+    }
     cfg.theme.show_caption = get_check(hwnd, ID_CB_CAPTION);
+    cfg.theme.title_aligned_with_label = get_check(hwnd, ID_CB_TITLE_ALIGNED);
+    cfg.theme.show_folder_icon = get_check(hwnd, ID_CB_SHOW_FOLDER_ICON);
+    cfg.theme.selection_light_theme = get_check(hwnd, ID_CB_SEL_LIGHT);
     cfg.theme.bk_image = get_text(hwnd, ID_ED_BK_IMAGE).trim().to_string();
 
     if let Ok(sz) = get_text(hwnd, ID_ED_ICON_FONT_SZ).trim().parse::<u16>() {
@@ -1366,15 +1756,44 @@ fn read_controls_into_cfg(hwnd: HWND, cfg: &mut AppConfig) {
     }
     cfg.theme.show_lnk_arrow = get_check(hwnd, ID_CB_LNK_ARROW);
     cfg.theme.only_icon = get_check(hwnd, ID_CB_ONLY_ICON);
+    if let Ok(sx) = get_text(hwnd, ID_ED_ICON_SPACING_X).trim().parse::<i32>() {
+        cfg.theme.icon_spacing_x = sx.clamp(0, 40);
+    }
+    if let Ok(sy) = get_text(hwnd, ID_ED_ICON_SPACING_Y).trim().parse::<i32>() {
+        cfg.theme.icon_spacing_y = sy.clamp(0, 40);
+    }
 
     cfg.layout.daily_auto_backup = get_check(hwnd, ID_CB_DAILY_BACKUP);
+    if let Ok(days) = get_text(hwnd, ID_ED_BACKUP_DAYS).trim().parse::<u32>() {
+        cfg.layout.backup_keep_days = days.clamp(1, 365);
+    }
 
     cfg.quick_box.enabled = get_check(hwnd, ID_CB_QUICK_EN);
     cfg.quick_box.double_alt_toggle = get_check(hwnd, ID_CB_QUICK_DALT);
     cfg.quick_box.topmost = get_check(hwnd, ID_CB_QUICK_TOP);
     cfg.quick_box.auto_hide_on_focus_loss = get_check(hwnd, ID_CB_QUICK_FOCUS);
+    cfg.quick_box.blur = get_check(hwnd, ID_CB_QUICK_BLUR);
+    let qh = get_text(hwnd, ID_ED_QUICK_HOTKEY).trim().to_string();
+    if !qh.is_empty() {
+        cfg.quick_box.hotkey = qh;
+    }
 
+    let ph = get_text(hwnd, ID_ED_PEEK_HOTKEY).trim().to_string();
+    if !ph.is_empty() {
+        cfg.advanced.peek_hotkey = ph;
+    }
+    let oh = get_text(hwnd, ID_ED_ORG_HOTKEY).trim().to_string();
+    if !oh.is_empty() {
+        cfg.advanced.organize_hotkey = oh;
+    }
+    cfg.advanced.box_blur = get_check(hwnd, ID_CB_BOX_BLUR);
+    let blur_pos = unsafe {
+        let sl_b = ctrl_hwnd(hwnd, ID_SL_BLUR_DEGREE);
+        SendMessageW(sl_b, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as i32
+    };
+    cfg.advanced.blur_degree = blur_pos.clamp(5, 100) as u8;
     cfg.advanced.box_animation = get_check(hwnd, ID_CB_ANIM);
+    cfg.advanced.show_text_box_entry = get_check(hwnd, ID_CB_SHOW_TEXT_BOX);
     cfg.advanced.handle_display_change = get_check(hwnd, ID_CB_DISPLAY_CHG);
 }
 
@@ -1597,6 +2016,20 @@ unsafe fn handle_settings_msg(
                     };
                     set_text(hwnd, ID_BTN_CLEAR_PINNED, "清空留桌白名单 (0项)");
                     disp.dispatch(AppAction::ClearDesktopPinnedWhitelist);
+                    LRESULT(0)
+                }
+                ID_BTN_RULE_EXPORT => {
+                    state_rc
+                        .borrow()
+                        .dispatcher
+                        .dispatch(AppAction::ExportRules);
+                    LRESULT(0)
+                }
+                ID_BTN_RULE_IMPORT => {
+                    state_rc
+                        .borrow()
+                        .dispatcher
+                        .dispatch(AppAction::ImportRules);
                     LRESULT(0)
                 }
                 ID_BTN_BK_BROWSE => {

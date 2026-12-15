@@ -31,14 +31,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const WM_MOUSEHOVER: u32 = 0x02A1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-use crate::config::{AppConfig, BoxSource, BoxTheme, DeskBox, IconSize, SortKind, ViewMode};
+use crate::config::{
+    AppConfig, BoxSource, BoxTheme, DeskBox, IconSize, SortKind, TextRepeat, ViewMode,
+};
 use crate::desktop::host::{
     apply_desktop_z_order, desktop_insert_after_hwnd, show_desktop_box_no_activate,
 };
 use crate::desktop::shell::IconBitmap;
 use crate::rules::{DesktopItem, TimeGroup};
 use crate::ui::actions::{ActionDispatcher, AppAction, ItemMenuCmd};
-use crate::ui::gdi::{fit_expanded_item_rect, make_argb, AlignH, AlignV, LayeredCanvas};
+use crate::ui::gdi::{
+    apply_window_blur, fit_expanded_item_rect, make_argb, AlignH, AlignV, LayeredCanvas,
+};
 
 const TITLE_HEIGHT: i32 = 34;
 const TAB_BAR_HEIGHT: i32 = 28;
@@ -64,6 +68,13 @@ enum HeaderBtn {
     Collapse,
     ViewMode,
     Menu,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MapNavBtn {
+    Back,
+    Forward,
+    Reload,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,20 +129,25 @@ struct BoxViewState {
     theme: BoxTheme,
     auto_expand_on_hover: bool,
     auto_switch_tab_on_hover: bool,
+    show_text_box_entry: bool,
     peek_topmost: bool,
     other_boxes: Vec<(String, String, RECT)>, // (id, title, rect) for merge menu / drag-merge
     items: Vec<DesktopItem>,
     icons: HashMap<PathBuf, Arc<IconBitmap>>,
     layout_items: Vec<DisplayRowItem>,
+    note_rects: Vec<(String, RECT, RECT)>, // (note_id, row_rect, check_rect)
     group_banners: Vec<GroupBanner>,
     tab_rects: Vec<RECT>,
     btn_rects: [(HeaderBtn, RECT); 4],
+    map_nav_rects: Vec<(MapNavBtn, RECT)>,
     scroll_y: i32,
     content_height: i32,
     selected_paths: HashSet<PathBuf>,
     selection_anchor: Option<usize>,
     hovered_idx: Option<usize>,
+    hovered_note: Option<String>,
     hovered_btn: Option<HeaderBtn>,
+    hovered_nav_btn: Option<MapNavBtn>,
     hovered_tab: Option<usize>,
     mouse_inside: bool,
     hover_expanded_temp: bool,
@@ -180,11 +196,13 @@ impl BoxWindow {
             theme,
             auto_expand_on_hover: cfg.general.auto_expand_on_hover,
             auto_switch_tab_on_hover: cfg.general.auto_switch_tab_on_hover,
+            show_text_box_entry: cfg.advanced.show_text_box_entry,
             peek_topmost,
             other_boxes: Vec::new(),
             items: Vec::new(),
             icons: HashMap::new(),
             layout_items: Vec::new(),
+            note_rects: Vec::new(),
             group_banners: Vec::new(),
             tab_rects: Vec::new(),
             btn_rects: [
@@ -193,12 +211,15 @@ impl BoxWindow {
                 (HeaderBtn::ViewMode, RECT::default()),
                 (HeaderBtn::Menu, RECT::default()),
             ],
+            map_nav_rects: Vec::new(),
             scroll_y: 0,
             content_height: 0,
             selected_paths: HashSet::new(),
             selection_anchor: None,
             hovered_idx: None,
+            hovered_note: None,
             hovered_btn: None,
+            hovered_nav_btn: None,
             hovered_tab: None,
             mouse_inside: false,
             hover_expanded_temp: false,
@@ -244,6 +265,7 @@ impl BoxWindow {
             DragAcceptFiles(hwnd, true);
         }
         let win = Self { hwnd, state };
+        apply_window_blur(hwnd, cfg.advanced.box_blur, cfg.advanced.blur_degree);
         win.render();
         win.set_visible(cfg.general.show_boxes);
         apply_desktop_z_order(hwnd, peek_topmost);
@@ -274,6 +296,7 @@ impl BoxWindow {
                 .unwrap_or_else(|| cfg.theme.clone());
             st.auto_expand_on_hover = cfg.general.auto_expand_on_hover;
             st.auto_switch_tab_on_hover = cfg.general.auto_switch_tab_on_hover;
+            st.show_text_box_entry = cfg.advanced.show_text_box_entry;
             st.peek_topmost = peek_topmost;
             st.other_boxes = other_boxes;
             st.items = items;
@@ -285,6 +308,7 @@ impl BoxWindow {
             }
         }
         if unsafe { IsWindow(self.hwnd).as_bool() } {
+            apply_window_blur(self.hwnd, cfg.advanced.box_blur, cfg.advanced.blur_degree);
             self.render();
             self.set_visible(cfg.general.show_boxes);
             apply_desktop_z_order(self.hwnd, peek_topmost);
@@ -363,7 +387,11 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
 
     {
         let theme = &st.theme;
-        let radius = if theme.round_corner { 10.0 } else { 0.0 };
+        let radius = if theme.round_corner {
+            theme.corner_radius.clamp(0, 28) as f32
+        } else {
+            0.0
+        };
 
         let body_alpha = if st.mouse_inside && theme.hover_full_visible {
             96
@@ -439,14 +467,25 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
         }
 
         if theme.show_caption {
+            let nav_extra = if st.map_nav_rects.is_empty() { 0 } else { 72 };
             let title_x = 12.0;
-            let title_w = (w - 116).max(40) as f32;
+            let title_w = (w - 116 - nav_extra).max(40) as f32;
             let tag_prefix = match st.data.active_tab_ref().map(|t| &t.source) {
-                Some(BoxSource::MapFolder { .. }) => "📁 ",
+                Some(BoxSource::MapFolder { .. }) if theme.show_folder_icon => "📁 ",
                 Some(BoxSource::Recent) => "🕒 ",
+                Some(BoxSource::TextBox { .. }) => "📝 ",
                 _ => "",
             };
-            let title_text = format!("{tag_prefix}{}", st.data.title());
+            let caption_title = if theme.title_aligned_with_label || st.data.tabs.len() <= 1 {
+                st.data.title()
+            } else {
+                st.data
+                    .tabs
+                    .first()
+                    .map(|t| t.title.as_str())
+                    .unwrap_or("新盒子")
+            };
+            let title_text = format!("{tag_prefix}{caption_title}");
             canvas.draw_text(
                 &title_text,
                 title_x,
@@ -462,6 +501,45 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
                 true,
             );
         }
+
+        // MapFolder navigation buttons (Back / Forward / Reload)
+        for (nav_btn, rc) in &st.map_nav_rects {
+            let is_hov = st.hovered_nav_btn == Some(*nav_btn);
+            if is_hov {
+                canvas.fill_round_rect(
+                    rc.left as f32,
+                    rc.top as f32,
+                    (rc.right - rc.left) as f32,
+                    (rc.bottom - rc.top) as f32,
+                    4.0,
+                    0x44FF_FFFF,
+                );
+            }
+            let glyph = match nav_btn {
+                MapNavBtn::Back => "←",
+                MapNavBtn::Forward => "→",
+                MapNavBtn::Reload => "↻",
+            };
+            canvas.draw_text(
+                glyph,
+                rc.left as f32,
+                rc.top as f32,
+                (rc.right - rc.left) as f32,
+                (rc.bottom - rc.top) as f32,
+                "Segoe UI Symbol",
+                12.0,
+                0xEEFF_FFFF,
+                AlignH::Center,
+                AlignV::Center,
+                false,
+                true,
+            );
+        }
+
+        let is_text_box = matches!(
+            st.data.active_tab_ref().map(|t| &t.source),
+            Some(BoxSource::TextBox { .. })
+        );
 
         // Header buttons
         for (btn, rc) in &st.btn_rects {
@@ -491,10 +569,16 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
                         "▲"
                     }
                 }
-                HeaderBtn::ViewMode => match st.data.view_mode {
-                    ViewMode::Icon => "☰",
-                    ViewMode::List => "⊞",
-                },
+                HeaderBtn::ViewMode => {
+                    if is_text_box {
+                        "＋"
+                    } else {
+                        match st.data.view_mode {
+                            ViewMode::Icon => "☰",
+                            ViewMode::List => "⊞",
+                        }
+                    }
+                }
                 HeaderBtn::Menu => "⋯",
             };
             let fg = if *btn == HeaderBtn::Lock && st.data.locked {
@@ -582,7 +666,159 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
                 (content_bottom - content_top).max(1) as f32,
             );
 
-            if st.layout_items.is_empty() {
+            if let Some(BoxSource::TextBox { items: notes }) =
+                st.data.active_tab_ref().map(|t| &t.source)
+            {
+                if notes.is_empty() {
+                    canvas.draw_text(
+                        "点击右上角 + 或右键新建待办 / 文本笔记~",
+                        16.0,
+                        content_top as f32,
+                        (w - 32).max(20) as f32,
+                        (content_bottom - content_top).max(20) as f32,
+                        &theme.icon_font_name,
+                        12.5,
+                        0xB8DC_E4F0,
+                        AlignH::Center,
+                        AlignV::Center,
+                        true,
+                        false,
+                    );
+                } else {
+                    for (idx, note) in notes.iter().enumerate() {
+                        let Some((_, row_rc, chk_rc)) = st.note_rects.get(idx) else {
+                            continue;
+                        };
+                        let mut rc = *row_rc;
+                        let mut crc = *chk_rc;
+                        rc.top -= st.scroll_y;
+                        rc.bottom -= st.scroll_y;
+                        crc.top -= st.scroll_y;
+                        crc.bottom -= st.scroll_y;
+                        if rc.bottom <= content_top || rc.top >= content_bottom {
+                            continue;
+                        }
+                        let is_hov = st.hovered_note.as_deref() == Some(note.id.as_str());
+                        let row_bg = if is_hov { 0x38FF_FFFF } else { 0x16FF_FFFF };
+                        canvas.fill_round_rect(
+                            rc.left as f32,
+                            rc.top as f32,
+                            (rc.right - rc.left) as f32,
+                            (rc.bottom - rc.top) as f32,
+                            6.0,
+                            row_bg,
+                        );
+                        // Checkbox
+                        let chk_fill = if note.strikethrough {
+                            0xCC3B_82F6
+                        } else {
+                            0x22FF_FFFF
+                        };
+                        canvas.fill_round_rect(
+                            crc.left as f32,
+                            crc.top as f32,
+                            (crc.right - crc.left) as f32,
+                            (crc.bottom - crc.top) as f32,
+                            4.0,
+                            chk_fill,
+                        );
+                        canvas.stroke_round_rect(
+                            crc.left as f32,
+                            crc.top as f32,
+                            (crc.right - crc.left) as f32,
+                            (crc.bottom - crc.top) as f32,
+                            4.0,
+                            1.0,
+                            0xAAFF_FFFF,
+                        );
+                        if note.strikethrough {
+                            canvas.draw_text(
+                                "✓",
+                                crc.left as f32,
+                                crc.top as f32 - 1.0,
+                                (crc.right - crc.left) as f32,
+                                (crc.bottom - crc.top) as f32,
+                                "Segoe UI Symbol",
+                                11.0,
+                                0xFFFF_FFFF,
+                                AlignH::Center,
+                                AlignV::Center,
+                                false,
+                                true,
+                            );
+                        }
+                        let remind_badge = note.remind_at.as_deref().map(|t| {
+                            let short_t = if t.len() > 11 { &t[5..] } else { t };
+                            if note.repeat == TextRepeat::Once {
+                                format!("⏰ {short_t}")
+                            } else {
+                                format!("⏰ {short_t} · {}", note.repeat.label())
+                            }
+                        });
+                        let badge_w = if remind_badge.is_some() { 116 } else { 0 };
+                        let text_x = (crc.right + 8) as f32;
+                        let text_w = (rc.right - crc.right - 14 - badge_w).max(30) as f32;
+                        let text_color = if note.strikethrough {
+                            0x99B8_C2D0
+                        } else {
+                            make_argb(100, theme.icon_font_color)
+                        };
+                        canvas.draw_text(
+                            &note.text,
+                            text_x,
+                            rc.top as f32,
+                            text_w,
+                            (rc.bottom - rc.top) as f32,
+                            &theme.icon_font_name,
+                            theme.icon_font_size.max(12) as f32,
+                            text_color,
+                            AlignH::Near,
+                            AlignV::Center,
+                            theme.icon_font_shadow && !note.strikethrough,
+                            true,
+                        );
+                        if note.strikethrough {
+                            let mid_y = (rc.top + rc.bottom) as f32 * 0.5;
+                            let approx_w = ((note.text.chars().count() as f32)
+                                * (theme.icon_font_size as f32 * 0.85))
+                                .min(text_w);
+                            canvas.draw_line(
+                                text_x,
+                                mid_y,
+                                text_x + approx_w.max(18.0),
+                                mid_y,
+                                1.2,
+                                0xCCB8_C2D0,
+                            );
+                        }
+                        if let Some(badge) = remind_badge {
+                            let bx = (rc.right - badge_w - 4) as f32;
+                            canvas.fill_round_rect(
+                                bx,
+                                (rc.top + 5) as f32,
+                                badge_w as f32,
+                                (rc.bottom - rc.top - 10).max(16) as f32,
+                                4.0,
+                                0x443B_82F6,
+                            );
+                            canvas.draw_text(
+                                &badge,
+                                bx + 3.0,
+                                rc.top as f32,
+                                (badge_w - 6) as f32,
+                                (rc.bottom - rc.top) as f32,
+                                &theme.icon_font_name,
+                                10.5,
+                                0xFFEE_F4FF,
+                                AlignH::Center,
+                                AlignV::Center,
+                                false,
+                                true,
+                            );
+                        }
+                    }
+                }
+            } else if st.layout_items.is_empty() {
                 canvas.draw_text(
                     "拖拽文件到盒子中分类整理桌面吧~",
                     16.0,
@@ -629,7 +865,7 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
 
                 // Draw items (defer single-selected item whose full name expands beyond normal cell)
                 let icon_px = match st.data.view_mode {
-                    ViewMode::Icon => st.data.icon_size.pixel_size(),
+                    ViewMode::Icon => grid_icon_px(&st.data),
                     ViewMode::List => 22,
                 };
                 let single_selected = st.selected_paths.len() == 1;
@@ -715,8 +951,13 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
                     let ry = start_client.y.min(cur_client.y) as f32;
                     let r_w = (start_client.x - cur_client.x).abs().max(1) as f32;
                     let r_h = (start_client.y - cur_client.y).abs().max(1) as f32;
-                    canvas.fill_round_rect(rx, ry, r_w, r_h, 2.0, 0x2E3B_82F6);
-                    canvas.stroke_round_rect(rx, ry, r_w, r_h, 2.0, 1.0, 0xCC60_A5FA);
+                    let (fill_c, stroke_c) = if theme.selection_light_theme {
+                        (0x44FF_FFFF, 0xCCEE_F4FF)
+                    } else {
+                        (0x2E3B_82F6, 0xCC60_A5FA)
+                    };
+                    canvas.fill_round_rect(rx, ry, r_w, r_h, 2.0, fill_c);
+                    canvas.stroke_round_rect(rx, ry, r_w, r_h, 2.0, 1.0, stroke_c);
                 }
 
                 // Vertical scrollbar indicator
@@ -774,6 +1015,8 @@ fn draw_box_row_item(
     if is_sel {
         let (fill_col, stroke_col) = if expanded_overlay {
             (0xEE1A_335C, 0xFF60_A5FA)
+        } else if theme.selection_light_theme {
+            (0x55FF_FFFF, 0xCCFF_FFFF)
         } else {
             (0x583B_82F6, 0xAA60_A5FA)
         };
@@ -851,6 +1094,10 @@ fn draw_box_row_item(
     }
 }
 
+fn grid_icon_px(data: &DeskBox) -> i32 {
+    data.icon_size.pixel_size().min(data.width.max(180) - 38)
+}
+
 fn recompute_layout(st: &mut BoxViewState) {
     let w = st.data.width.max(180);
     let right_pad = 8;
@@ -872,6 +1119,29 @@ fn recompute_layout(st: &mut BoxViewState) {
                 bottom: btn_y + BTN_SIZE,
             },
         );
+    }
+
+    st.map_nav_rects.clear();
+    if matches!(
+        st.data.active_tab_ref().map(|t| &t.source),
+        Some(BoxSource::MapFolder { .. })
+    ) {
+        let nav_btns = [MapNavBtn::Reload, MapNavBtn::Forward, MapNavBtn::Back];
+        let base_right = st.btn_rects[0].1.left - 4;
+        for (i, nb) in nav_btns.iter().enumerate() {
+            let bx = base_right - (i as i32 + 1) * (BTN_SIZE + 2);
+            if bx > 76 {
+                st.map_nav_rects.push((
+                    *nb,
+                    RECT {
+                        left: bx,
+                        top: btn_y,
+                        right: bx + BTN_SIZE,
+                        bottom: btn_y + BTN_SIZE,
+                    },
+                ));
+            }
+        }
     }
 
     st.tab_rects.clear();
@@ -899,21 +1169,53 @@ fn recompute_layout(st: &mut BoxViewState) {
     let view_h = (h - content_top - 6).max(1);
 
     st.layout_items.clear();
+    st.note_rects.clear();
     st.group_banners.clear();
+
+    if let Some(BoxSource::TextBox { items: notes }) = st.data.active_tab_ref().map(|t| &t.source) {
+        let pad_x = 10;
+        let row_h = 32;
+        let row_gap = 4;
+        let usable_w = (w - pad_x * 2 - 6).max(60);
+        let mut cur_y = content_top;
+        for note in notes {
+            let row_rc = RECT {
+                left: pad_x,
+                top: cur_y,
+                right: pad_x + usable_w,
+                bottom: cur_y + row_h,
+            };
+            let chk_rc = RECT {
+                left: pad_x + 8,
+                top: cur_y + (row_h - 16) / 2,
+                right: pad_x + 24,
+                bottom: cur_y + (row_h - 16) / 2 + 16,
+            };
+            st.note_rects.push((note.id.clone(), row_rc, chk_rc));
+            cur_y += row_h + row_gap;
+        }
+        st.content_height = (cur_y - content_top).max(0);
+        let max_scroll = (st.content_height - view_h).max(0);
+        st.scroll_y = st.scroll_y.clamp(0, max_scroll);
+        return;
+    }
 
     let now = Local::now();
     let pad_x = 10;
     let usable_w = (w - pad_x * 2 - 6).max(40);
+    let spacing_x = st.theme.icon_spacing_x.clamp(0, 40);
+    let spacing_y = st.theme.icon_spacing_y.clamp(0, 40);
     let (cell_w, cell_h) = match st.data.view_mode {
         ViewMode::Icon => {
-            let (cw, ch) = st.data.icon_size.cell_size();
-            let icon_px = st.data.icon_size.pixel_size();
+            let icon_px = grid_icon_px(&st.data);
+            let (cw, ch) = IconSize::from_pixels(icon_px).cell_size();
+            let width = (cw + spacing_x).min(usable_w);
             if st.theme.only_icon {
-                (cw, icon_px + 18)
+                (width, icon_px + 18 + spacing_y)
             } else {
                 let two_lines_min = (st.theme.icon_font_size.max(9) as i32 * 11 / 4).max(34);
                 let min_cell_h = 6 + icon_px + 3 + two_lines_min + 4;
-                (cw, ch.max(min_cell_h))
+                (width, ch.max(min_cell_h) + spacing_y)
             }
         }
         ViewMode::List => (usable_w, 30),
@@ -1559,6 +1861,16 @@ unsafe fn handle_box_msg(
                     need_render = true;
                 }
 
+                let new_nav_btn = st
+                    .map_nav_rects
+                    .iter()
+                    .find(|(_, rc)| pt_in_rect(rc, x, y))
+                    .map(|(b, _)| *b);
+                if new_nav_btn != st.hovered_nav_btn {
+                    st.hovered_nav_btn = new_nav_btn;
+                    need_render = true;
+                }
+
                 let new_tab = st.tab_rects.iter().position(|rc| pt_in_rect(rc, x, y));
                 if new_tab != st.hovered_tab {
                     st.hovered_tab = new_tab;
@@ -1590,6 +1902,20 @@ unsafe fn handle_box_msg(
                     st.hovered_idx = new_item;
                     need_render = true;
                 }
+
+                let new_note = if y >= content_top && !st.note_rects.is_empty() {
+                    let vy = y + st.scroll_y;
+                    st.note_rects
+                        .iter()
+                        .find(|(_, rc, _)| pt_in_rect(rc, x, vy))
+                        .map(|(id, _, _)| id.clone())
+                } else {
+                    None
+                };
+                if new_note != st.hovered_note {
+                    st.hovered_note = new_note;
+                    need_render = true;
+                }
             }
             if let Some(act) = action_to_send {
                 let disp = state_rc.borrow().dispatcher.clone();
@@ -1616,8 +1942,10 @@ unsafe fn handle_box_msg(
                 st.tracking_leave = false;
                 st.mouse_inside = false;
                 st.hovered_btn = None;
+                st.hovered_nav_btn = None;
                 st.hovered_tab = None;
                 st.hovered_idx = None;
+                st.hovered_note = None;
                 if st.hover_expanded_temp {
                     st.hover_expanded_temp = false;
                     action_to_send = Some(AppAction::SetBoxHoverExpand {
@@ -1650,17 +1978,34 @@ unsafe fn handle_box_msg(
 
                 if let Some((btn, _)) = st.btn_rects.iter().find(|(_, rc)| pt_in_rect(rc, x, y)) {
                     let box_id = st.box_id.clone();
+                    let is_text_box = matches!(
+                        st.data.active_tab_ref().map(|t| &t.source),
+                        Some(BoxSource::TextBox { .. })
+                    );
                     match btn {
                         HeaderBtn::Lock => action = Some(AppAction::ToggleLock { box_id }),
                         HeaderBtn::Collapse => action = Some(AppAction::ToggleCollapse { box_id }),
                         HeaderBtn::ViewMode => {
-                            let next = match st.data.view_mode {
-                                ViewMode::Icon => ViewMode::List,
-                                ViewMode::List => ViewMode::Icon,
-                            };
-                            action = Some(AppAction::SetViewMode { box_id, mode: next });
+                            if is_text_box {
+                                action = Some(AppAction::TextNoteAdd { box_id });
+                            } else {
+                                let next = match st.data.view_mode {
+                                    ViewMode::Icon => ViewMode::List,
+                                    ViewMode::List => ViewMode::Icon,
+                                };
+                                action = Some(AppAction::SetViewMode { box_id, mode: next });
+                            }
                         }
                         HeaderBtn::Menu => open_menu = true,
+                    }
+                } else if let Some((nav, _)) =
+                    st.map_nav_rects.iter().find(|(_, rc)| pt_in_rect(rc, x, y))
+                {
+                    let box_id = st.box_id.clone();
+                    match nav {
+                        MapNavBtn::Back => action = Some(AppAction::MapFolderBack { box_id }),
+                        MapNavBtn::Forward => action = Some(AppAction::MapFolderForward { box_id }),
+                        MapNavBtn::Reload => action = Some(AppAction::MapFolderReload { box_id }),
                     }
                 } else if let Some(edge) =
                     hit_test_resize_edge(x, y, st.data.width, h, st.data.locked, collapsed)
@@ -1694,7 +2039,21 @@ unsafe fn handle_box_msg(
                     }
                 } else {
                     let content_top = box_content_top(&st.data);
-                    if y >= content_top {
+                    if y >= content_top && !st.note_rects.is_empty() {
+                        let vy = y + st.scroll_y;
+                        if let Some((nid, _, chk_rc)) = st
+                            .note_rects
+                            .iter()
+                            .find(|(_, rc, _)| pt_in_rect(rc, x, vy))
+                        {
+                            if pt_in_rect(chk_rc, x, vy) {
+                                action = Some(AppAction::TextNoteToggleStrike {
+                                    box_id: st.box_id.clone(),
+                                    note_id: nid.clone(),
+                                });
+                            }
+                        }
+                    } else if y >= content_top {
                         let vy = y + st.scroll_y;
                         let hit_idx = st
                             .layout_items
@@ -1813,7 +2172,16 @@ unsafe fn handle_box_msg(
                     });
                 } else {
                     let vy = y + st.scroll_y;
-                    if let Some(idx) = st
+                    if let Some((nid, _, _)) = st
+                        .note_rects
+                        .iter()
+                        .find(|(_, rc, _)| pt_in_rect(rc, x, vy))
+                    {
+                        action = Some(AppAction::TextNoteEdit {
+                            box_id: st.box_id.clone(),
+                            note_id: nid.clone(),
+                        });
+                    } else if let Some(idx) = st
                         .layout_items
                         .iter()
                         .position(|row| pt_in_rect(&row.rect, x, vy))
@@ -1835,6 +2203,28 @@ unsafe fn handle_box_msg(
         }
         WM_RBUTTONUP => {
             let (x, y) = lparam_xy(lparam);
+            let is_text_box = matches!(
+                state_rc.borrow().data.active_tab_ref().map(|t| &t.source),
+                Some(BoxSource::TextBox { .. })
+            );
+            if is_text_box {
+                let hit_note = {
+                    let st = state_rc.borrow();
+                    let content_top = box_content_top(&st.data);
+                    if y >= content_top {
+                        let vy = y + st.scroll_y;
+                        st.note_rects
+                            .iter()
+                            .find(|(_, rc, _)| pt_in_rect(rc, x, vy))
+                            .map(|(id, _, _)| id.clone())
+                    } else {
+                        None
+                    }
+                };
+                render_state(hwnd, state_rc);
+                show_text_box_context_menu(hwnd, state_rc, hit_note);
+                return LRESULT(0);
+            }
             let selected_items = {
                 let mut st = state_rc.borrow_mut();
                 let content_top = box_content_top(&st.data);
@@ -1967,13 +2357,14 @@ fn show_box_context_menu(
     state_rc: &Rc<RefCell<BoxViewState>>,
     selected_items: Vec<DesktopItem>,
 ) {
-    let (data, others, has_selection, has_items, disp) = {
+    let (data, others, has_selection, has_items, show_text_box_entry, disp) = {
         let st = state_rc.borrow();
         (
             st.data.clone(),
             st.other_boxes.clone(),
             !st.selected_paths.is_empty(),
             st.layout_items.iter().any(|r| r.item.name != ".."),
+            st.show_text_box_entry,
             st.dispatcher.clone(),
         )
     };
@@ -2055,19 +2446,6 @@ fn show_box_context_menu(
                 HSTRING::from("删除到回收站")
             };
             let _ = AppendMenuW(menu, MF_STRING, 6, PCWSTR(del_lbl.as_ptr()));
-            let is_organizer = matches!(
-                data.active_tab_ref().map(|t| &t.source),
-                Some(BoxSource::Organizer { .. })
-            );
-            if is_organizer {
-                let out_lbl = if multi {
-                    HSTRING::from(format!("移出到桌面 ({count} 项)"))
-                } else {
-                    HSTRING::from("移出到桌面")
-                };
-                let _ = AppendMenuW(menu, MF_STRING, 8, PCWSTR(out_lbl.as_ptr()));
-            }
-
             if !multi {
                 let _ = AppendMenuW(menu, MF_STRING, 7, w!("属性"));
             }
@@ -2121,11 +2499,19 @@ fn show_box_context_menu(
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, 12, w!("创建盒子"));
         let _ = AppendMenuW(menu, MF_STRING, 13, w!("创建映射盒子..."));
+        if show_text_box_entry {
+            let _ = AppendMenuW(menu, MF_STRING, 17, w!("创建文本盒子"));
+        }
         if matches!(
             data.active_tab_ref().map(|t| &t.source),
             Some(BoxSource::MapFolder { .. })
         ) {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, 14, w!("在映射目录中新建文件夹"));
+            let _ = AppendMenuW(menu, MF_STRING, 50, w!("返回上一目录"));
+            let _ = AppendMenuW(menu, MF_STRING, 51, w!("前进到下一目录"));
+            let _ = AppendMenuW(menu, MF_STRING, 52, w!("刷新映射目录"));
+            let _ = AppendMenuW(menu, MF_STRING, 53, w!("更换映射文件夹..."));
         }
         if has_items || has_selection {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -2139,9 +2525,14 @@ fn show_box_context_menu(
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
         if let Ok(view_sub) = CreatePopupMenu() {
-            let _ = AppendMenuW(view_sub, MF_STRING, 20, w!("大图标"));
-            let _ = AppendMenuW(view_sub, MF_STRING, 21, w!("中等图标"));
-            let _ = AppendMenuW(view_sub, MF_STRING, 22, w!("小图标"));
+            let _ = AppendMenuW(view_sub, MF_STRING, 20, w!("大图标 (64 px)"));
+            let _ = AppendMenuW(view_sub, MF_STRING, 21, w!("中等图标 (48 px)"));
+            let _ = AppendMenuW(view_sub, MF_STRING, 22, w!("小图标 (32 px)"));
+            let custom = HSTRING::from(match data.icon_size {
+                IconSize::Pixels(_) => format!("自定义大小 ({} px)…", data.icon_size.pixel_size()),
+                _ => "自定义大小…".to_string(),
+            });
+            let _ = AppendMenuW(view_sub, MF_STRING, 24, PCWSTR(custom.as_ptr()));
             let _ = AppendMenuW(view_sub, MF_STRING, 23, w!("列表视图"));
             let checked = match data.view_mode {
                 ViewMode::List => 23,
@@ -2149,6 +2540,7 @@ fn show_box_context_menu(
                     IconSize::Large => 20,
                     IconSize::Medium => 21,
                     IconSize::Small => 22,
+                    IconSize::Pixels(_) => 24,
                 },
             };
             let _ = CheckMenuItem(view_sub, checked, MF_CHECKED.0);
@@ -2166,6 +2558,7 @@ fn show_box_context_menu(
             let _ = AppendMenuW(sort_sub, MF_STRING, 31, w!("大小"));
             let _ = AppendMenuW(sort_sub, MF_STRING, 32, w!("项目类型"));
             let _ = AppendMenuW(sort_sub, MF_STRING, 33, w!("修改日期"));
+            let _ = AppendMenuW(sort_sub, MF_STRING, 35, w!("打开次数"));
             let _ = AppendMenuW(sort_sub, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(sort_sub, MF_STRING, 34, w!("按修改日期分组"));
             let sort_id = match data.sort_kind {
@@ -2173,6 +2566,7 @@ fn show_box_context_menu(
                 SortKind::Size => 31,
                 SortKind::ItemType => 32,
                 SortKind::ModifiedTime => 33,
+                SortKind::OpenCount => 35,
             };
             let _ = CheckMenuItem(sort_sub, sort_id, MF_CHECKED.0);
             let _ = CheckMenuItem(
@@ -2242,6 +2636,7 @@ fn show_box_context_menu(
         }
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, 47, w!("当前盒子外观主题..."));
         let _ = AppendMenuW(menu, MF_STRING, 45, w!("设置中心..."));
         let _ = AppendMenuW(menu, MF_STRING, 46, w!("解散盒子"));
 
@@ -2270,6 +2665,11 @@ fn show_box_context_menu(
             12 => disp.dispatch(AppAction::CreateOrganizerBox),
             13 => disp.dispatch(AppAction::CreateMapBox),
             14 => disp.dispatch(AppAction::NewFolderInBox { box_id: data.id }),
+            17 => disp.dispatch(AppAction::CreateTextBox),
+            50 => disp.dispatch(AppAction::MapFolderBack { box_id: data.id }),
+            51 => disp.dispatch(AppAction::MapFolderForward { box_id: data.id }),
+            52 => disp.dispatch(AppAction::MapFolderReload { box_id: data.id }),
+            53 => disp.dispatch(AppAction::MapFolderChangeDir { box_id: data.id }),
             15 => {
                 select_all_items(&mut state_rc.borrow_mut());
                 render_state(hwnd, state_rc);
@@ -2282,36 +2682,15 @@ fn show_box_context_menu(
                 }
                 render_state(hwnd, state_rc);
             }
-            20 => {
-                disp.dispatch(AppAction::SetViewMode {
-                    box_id: data.id.clone(),
-                    mode: ViewMode::Icon,
-                });
-                disp.dispatch(AppAction::SetIconSize {
-                    box_id: data.id,
-                    size: IconSize::Large,
-                });
-            }
-            21 => {
-                disp.dispatch(AppAction::SetViewMode {
-                    box_id: data.id.clone(),
-                    mode: ViewMode::Icon,
-                });
-                disp.dispatch(AppAction::SetIconSize {
-                    box_id: data.id,
-                    size: IconSize::Medium,
-                });
-            }
-            22 => {
-                disp.dispatch(AppAction::SetViewMode {
-                    box_id: data.id.clone(),
-                    mode: ViewMode::Icon,
-                });
-                disp.dispatch(AppAction::SetIconSize {
-                    box_id: data.id,
-                    size: IconSize::Small,
-                });
-            }
+            20..=22 => disp.dispatch(AppAction::SetIconSize {
+                box_id: data.id,
+                size: match id {
+                    20 => IconSize::Large,
+                    21 => IconSize::Medium,
+                    _ => IconSize::Small,
+                },
+            }),
+            24 => disp.dispatch(AppAction::PromptIconSize { box_id: data.id }),
             23 => disp.dispatch(AppAction::SetViewMode {
                 box_id: data.id,
                 mode: ViewMode::List,
@@ -2353,6 +2732,15 @@ fn show_box_context_menu(
                 },
             }),
             34 => disp.dispatch(AppAction::ToggleGroupByTime { box_id: data.id }),
+            35 => disp.dispatch(AppAction::SetSort {
+                box_id: data.id,
+                kind: SortKind::OpenCount,
+                asc: if data.sort_kind == SortKind::OpenCount {
+                    !data.sort_asc
+                } else {
+                    false
+                },
+            }),
             40 => disp.dispatch(AppAction::RenameBox { box_id: data.id }),
             41 => disp.dispatch(AppAction::ToggleLock { box_id: data.id }),
             42 => disp.dispatch(AppAction::TogglePinExpand { box_id: data.id }),
@@ -2363,6 +2751,151 @@ fn show_box_context_menu(
             44 => disp.dispatch(AppAction::SeparateAllTabs { box_id: data.id }),
             45 => disp.dispatch(AppAction::OpenSettings { tab: 2 }),
             46 => disp.dispatch(AppAction::DisbandBox { box_id: data.id }),
+            47 => disp.dispatch(AppAction::OpenBoxThemeSettings { box_id: data.id }),
+            _ => {}
+        }
+    }
+}
+
+fn show_text_box_context_menu(
+    hwnd: HWND,
+    state_rc: &Rc<RefCell<BoxViewState>>,
+    hit_note_id: Option<String>,
+) {
+    let (data, disp, hit_note) = {
+        let st = state_rc.borrow();
+        let note = hit_note_id.as_deref().and_then(|nid| {
+            if let Some(BoxSource::TextBox { items }) = st.data.active_tab_ref().map(|t| &t.source)
+            {
+                items.iter().find(|n| n.id == nid).cloned()
+            } else {
+                None
+            }
+        });
+        (st.data.clone(), st.dispatcher.clone(), note)
+    };
+
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(menu, MF_STRING, 1, w!("新建文本..."));
+        if let Some(ref note) = hit_note {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, 2, w!("重命名 / 编辑(&M)..."));
+            if note.strikethrough {
+                let _ = AppendMenuW(menu, MF_STRING, 3, w!("移除删除线"));
+            } else {
+                let _ = AppendMenuW(menu, MF_STRING, 3, w!("添加删除线"));
+            }
+            let _ = AppendMenuW(menu, MF_STRING, 4, w!("设置提醒时间..."));
+            if note.remind_at.is_some() {
+                let _ = AppendMenuW(menu, MF_STRING, 5, w!("取消提醒"));
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, 6, w!("复制(&C)"));
+            let _ = AppendMenuW(menu, MF_STRING, 9, w!("删除(&D)"));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, 7, w!("粘贴(&P)（按行拆条）"));
+        let _ = AppendMenuW(menu, MF_STRING, 8, w!("粘贴为单条(&M)"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, 40, w!("重命名盒子..."));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING
+                | if data.locked {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            41,
+            w!("锁定位置与大小"),
+        );
+        let _ = AppendMenuW(menu, MF_STRING, 47, w!("当前盒子外观主题..."));
+        let _ = AppendMenuW(menu, MF_STRING, 45, w!("设置中心..."));
+        let _ = AppendMenuW(menu, MF_STRING, 46, w!("解散文本盒子"));
+
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+
+        let id = cmd.0 as usize;
+        match id {
+            1 => disp.dispatch(AppAction::TextNoteAdd { box_id: data.id }),
+            2 => {
+                if let Some(n) = hit_note {
+                    disp.dispatch(AppAction::TextNoteEdit {
+                        box_id: data.id,
+                        note_id: n.id,
+                    });
+                }
+            }
+            3 => {
+                if let Some(n) = hit_note {
+                    disp.dispatch(AppAction::TextNoteToggleStrike {
+                        box_id: data.id,
+                        note_id: n.id,
+                    });
+                }
+            }
+            4 => {
+                if let Some(n) = hit_note {
+                    disp.dispatch(AppAction::TextNotePromptReminder {
+                        box_id: data.id,
+                        note_id: n.id,
+                    });
+                }
+            }
+            5 => {
+                if let Some(n) = hit_note {
+                    disp.dispatch(AppAction::TextNoteSetReminder {
+                        box_id: data.id,
+                        note_id: n.id,
+                        remind_at: None,
+                        repeat: TextRepeat::Once,
+                    });
+                }
+            }
+            6 => {
+                if let Some(n) = hit_note {
+                    disp.dispatch(AppAction::TextNoteCopy {
+                        box_id: data.id,
+                        note_id: n.id,
+                    });
+                }
+            }
+            7 => disp.dispatch(AppAction::TextNotePaste {
+                box_id: data.id,
+                merge_single: false,
+            }),
+            8 => disp.dispatch(AppAction::TextNotePaste {
+                box_id: data.id,
+                merge_single: true,
+            }),
+            9 => {
+                if let Some(n) = hit_note {
+                    disp.dispatch(AppAction::TextNoteDelete {
+                        box_id: data.id,
+                        note_id: n.id,
+                    });
+                }
+            }
+            40 => disp.dispatch(AppAction::RenameBox { box_id: data.id }),
+            41 => disp.dispatch(AppAction::ToggleLock { box_id: data.id }),
+            45 => disp.dispatch(AppAction::OpenSettings { tab: 2 }),
+            46 => disp.dispatch(AppAction::DisbandBox { box_id: data.id }),
+            47 => disp.dispatch(AppAction::OpenBoxThemeSettings { box_id: data.id }),
             _ => {}
         }
     }

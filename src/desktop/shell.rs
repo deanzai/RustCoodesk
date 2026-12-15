@@ -4,28 +4,34 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Local};
-use windows::core::{w, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HWND, MAX_PATH, SIZE};
+use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, MAX_PATH, SIZE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
     OPENFILENAMEW,
 };
 use windows::Win32::UI::Shell::{
-    BHID_ThumbnailHandler, FOLDERID_Desktop, FOLDERID_PublicDesktop, IShellItemImageFactory,
+    FOLDERID_Desktop, FOLDERID_PublicDesktop, FOLDERID_Recent, IShellItemImageFactory, IShellLinkW,
     SHBrowseForFolderW, SHCreateItemFromParsingName, SHFileOperationW, SHGetFileInfoW,
-    SHGetKnownFolderPath, SHGetPathFromIDListW, ShellExecuteExW, ShellExecuteW, BIF_NEWDIALOGSTYLE,
-    BIF_RETURNONLYFSDIRS, BROWSEINFOW, FOF_ALLOWUNDO, FO_DELETE, KNOWN_FOLDER_FLAG,
-    SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHFILEINFOW, SHFILEOPSTRUCTW, SHGFI_DISPLAYNAME,
-    SHGFI_ICON, SHGFI_LARGEICON, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES, SIIGBF_BIGGERSIZEOK,
+    SHGetKnownFolderPath, SHGetPathFromIDListW, ShellExecuteExW, ShellExecuteW, ShellLink,
+    BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, FOF_ALLOWUNDO, FO_DELETE,
+    KNOWN_FOLDER_FLAG, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHFILEINFOW, SHFILEOPSTRUCTW,
+    SHGFI_DISPLAYNAME, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES,
     SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetIconInfo, HICON, ICONINFO, SW_SHOWNORMAL,
+    AllowSetForegroundWindow, DestroyIcon, GetIconInfo, ASFW_ANY, HICON, ICONINFO, SW_SHOWNORMAL,
 };
 
 use crate::rules::DesktopItem;
@@ -69,6 +75,10 @@ impl IconCache {
 
     pub fn clear(&mut self) {
         self.cache.clear();
+    }
+
+    pub fn retain_in_use(&mut self) {
+        self.cache.retain(|_, bmp| Arc::strong_count(bmp) > 1);
     }
 
     pub fn get_or_load(&mut self, path: &Path, size: i32, is_dir: bool) -> Option<Arc<IconBitmap>> {
@@ -259,7 +269,15 @@ pub fn query_shell_display_name(path: &Path) -> Option<String> {
 /// Extracts an icon via `IShellItemImageFactory` (crisp high-DPI) and falls back to `SHGetFileInfoW`,
 /// converting immediately to an owned in-memory premultiplied BGRA buffer.
 pub fn extract_icon_bitmap(path: &Path, size: i32, is_dir: bool) -> Option<IconBitmap> {
-    let size = size.clamp(16, 128);
+    // Shell parsing names require Windows separators even when read_dir accepts '/'.
+    let normalized: PathBuf;
+    let path = if path.as_os_str().as_encoded_bytes().contains(&b'/') {
+        normalized = path.components().collect();
+        normalized.as_path()
+    } else {
+        path
+    };
+    let size = size.clamp(16, 256);
     if let Some(bmp) = extract_via_image_factory(path, size) {
         return Some(bmp);
     }
@@ -272,12 +290,8 @@ fn extract_via_image_factory(path: &Path, size: i32) -> Option<IconBitmap> {
     unsafe {
         let factory: IShellItemImageFactory =
             SHCreateItemFromParsingName(PCWSTR(wpath.as_ptr()), None).ok()?;
-        let _ = BHID_ThumbnailHandler; // keep reference check unused
         let hbm = factory
-            .GetImage(
-                SIZE { cx: size, cy: size },
-                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
-            )
+            .GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY)
             .ok()?;
         let res = hbitmap_to_bgra(hbm);
         let _ = DeleteObject(hbm);
@@ -329,6 +343,41 @@ unsafe fn hicon_to_bgra(hicon: HICON) -> Option<IconBitmap> {
     }
 }
 
+// Shell providers return both straight and premultiplied BGRA. A nonzero
+// alpha smaller than a color channel rules out premultiplication for the image.
+fn normalize_shell_pixels(pixels: &mut [u8]) {
+    let mut has_alpha = false;
+    let straight = pixels.as_chunks::<4>().0.iter().any(|p| {
+        has_alpha |= p[3] != 0;
+        p[3] != 0 && p[..3].iter().any(|&c| c > p[3])
+    });
+    for p in pixels.as_chunks_mut::<4>().0 {
+        let alpha = u16::from(p[3]);
+        if !has_alpha {
+            p[3] = 255;
+        } else if alpha == 0 {
+            p[..3].fill(0);
+        } else if straight && alpha < 255 {
+            for channel in &mut p[..3] {
+                *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
+#[test]
+fn shell_pixels_are_premultiplied_once() {
+    let mut raw = [255, 128, 64, 128, 255, 255, 255, 0, 64, 32, 0, 128];
+    normalize_shell_pixels(&mut raw);
+    assert_eq!(raw, [128, 64, 32, 128, 0, 0, 0, 0, 32, 16, 0, 128]);
+    let once = raw;
+    normalize_shell_pixels(&mut raw);
+    assert_eq!(raw, once);
+    let mut rgb = [24, 20, 30, 0];
+    normalize_shell_pixels(&mut rgb);
+    assert_eq!(rgb, [24, 20, 30, 255]);
+}
+
 unsafe fn hbitmap_to_bgra(hbm: HBITMAP) -> Option<IconBitmap> {
     if hbm.0.is_null() {
         return None;
@@ -378,29 +427,7 @@ unsafe fn hbitmap_to_bgra(hbm: HBITMAP) -> Option<IconBitmap> {
             return None;
         }
 
-        // Ensure premultiplied alpha for AlphaBlend / GDI+ PixelFormat32bppPARGB
-        let mut has_any_alpha = false;
-        for px in pixels.as_chunks::<4>().0 {
-            if px[3] != 0 {
-                has_any_alpha = true;
-                break;
-            }
-        }
-        if !has_any_alpha {
-            // Legacy non-alpha bitmap: mark non-black or all pixels opaque
-            for px in pixels.as_chunks_mut::<4>().0 {
-                px[3] = 255;
-            }
-        } else {
-            for px in pixels.as_chunks_mut::<4>().0 {
-                let a = px[3] as u32;
-                if a < 255 {
-                    px[0] = ((px[0] as u32 * a) / 255) as u8;
-                    px[1] = ((px[1] as u32 * a) / 255) as u8;
-                    px[2] = ((px[2] as u32 * a) / 255) as u8;
-                }
-            }
-        }
+        normalize_shell_pixels(&mut pixels);
 
         Some(IconBitmap {
             width: w as u32,
@@ -410,12 +437,13 @@ unsafe fn hbitmap_to_bgra(hbm: HBITMAP) -> Option<IconBitmap> {
     }
 }
 
-pub fn open_item(hwnd: HWND, path: &Path) {
+pub fn open_item(_hwnd: HWND, path: &Path) {
     let wpath = HSTRING::from(path.as_os_str());
-    // SAFETY: Standard ShellExecuteW launch.
+    // SAFETY: Standard ShellExecuteW launch with foreground activation permitted.
     unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         ShellExecuteW(
-            hwnd,
+            HWND::default(),
             w!("open"),
             PCWSTR(wpath.as_ptr()),
             PCWSTR::null(),
@@ -427,8 +455,9 @@ pub fn open_item(hwnd: HWND, path: &Path) {
 
 pub fn open_item_as_admin(hwnd: HWND, path: &Path) {
     let wpath = HSTRING::from(path.as_os_str());
-    // SAFETY: Standard ShellExecuteW runas verb.
+    // SAFETY: Standard ShellExecuteW runas verb with foreground activation permitted.
     unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         ShellExecuteW(
             hwnd,
             w!("runas"),
@@ -457,12 +486,13 @@ pub fn open_properties(hwnd: HWND, path: &Path) {
     }
 }
 
-pub fn open_in_explorer(hwnd: HWND, path: &Path) {
+pub fn open_in_explorer(_hwnd: HWND, path: &Path) {
     let args = HSTRING::from(format!("/select,\"{}\"", path.display()));
-    // SAFETY: Launches explorer.exe with `/select`.
+    // SAFETY: Launches explorer.exe with `/select` and foreground activation permitted.
     unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         ShellExecuteW(
-            hwnd,
+            HWND::default(),
             w!("open"),
             w!("explorer.exe"),
             PCWSTR(args.as_ptr()),
@@ -637,5 +667,185 @@ pub fn save_file_dialog(
         } else {
             None
         }
+    }
+}
+
+/// Resolves a Windows `.lnk` shortcut file to its target filesystem path via `IShellLinkW`.
+pub fn resolve_lnk_target(path: &Path) -> Option<PathBuf> {
+    let is_lnk = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("lnk"))
+        .unwrap_or(false);
+    if !is_lnk || !path.exists() {
+        return None;
+    }
+    // SAFETY: Standard STA COM instantiation of `ShellLink` / `IPersistFile`.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        let wpath = HSTRING::from(path.as_os_str());
+        persist.Load(PCWSTR(wpath.as_ptr()), STGM_READ).ok()?;
+        let mut target_buf = [0u16; MAX_PATH as usize];
+        let mut find_data = Default::default();
+        if link.GetPath(&mut target_buf, &mut find_data, 0).is_err() {
+            return None;
+        }
+        let len = target_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(target_buf.len());
+        if len == 0 {
+            return None;
+        }
+        Some(PathBuf::from(String::from_utf16_lossy(&target_buf[..len])))
+    }
+}
+
+/// Returns `true` if `path` is a `.lnk` shortcut pointing to an existing directory.
+pub fn resolve_lnk_is_dir(path: &Path) -> bool {
+    resolve_lnk_target(path)
+        .map(|target| target.is_dir())
+        .unwrap_or(false)
+}
+
+/// Enumerates recently accessed items from Windows `FOLDERID_Recent` (`%APPDATA%\Microsoft\Windows\Recent`).
+pub fn enumerate_recent_items(limit: usize) -> Vec<DesktopItem> {
+    let recent_dir = unsafe {
+        SHGetKnownFolderPath(&FOLDERID_Recent, KNOWN_FOLDER_FLAG(0), None)
+            .ok()
+            .map(|p| {
+                let guard = CoTaskMemStr(p);
+                PathBuf::from(guard.0.to_string().unwrap_or_default())
+            })
+    };
+    let Some(dir) = recent_dir else {
+        return Vec::new();
+    };
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut lnks: Vec<(PathBuf, Option<DateTime<Local>>)> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let is_lnk = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("lnk"))
+            .unwrap_or(false);
+        if !is_lnk {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(DateTime::<Local>::from);
+        lnks.push((p, mtime));
+    }
+    lnks.sort_by_key(|item| std::cmp::Reverse(item.1));
+
+    let mut result = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (lnk_path, lnk_mtime) in lnks {
+        if result.len() >= limit {
+            break;
+        }
+        let Some(target) = resolve_lnk_target(&lnk_path) else {
+            continue;
+        };
+        if !target.exists() {
+            continue;
+        }
+        let key = target.to_string_lossy().to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&target) else {
+            continue;
+        };
+        let name = target
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| target.to_string_lossy().into_owned());
+        let is_dir = meta.is_dir();
+        let modified = lnk_mtime.or_else(|| meta.modified().ok().map(DateTime::<Local>::from));
+        let item_type = if is_dir {
+            "文件夹".to_string()
+        } else {
+            target
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| format!("{} 文件", e.to_ascii_uppercase()))
+                .unwrap_or_else(|| "文件".to_string())
+        };
+        result.push(DesktopItem {
+            name: name.clone(),
+            display_name: name,
+            path: target,
+            is_dir,
+            is_hidden: false,
+            is_shortcut: false,
+            is_virtual: false,
+            size: if is_dir { 0 } else { meta.len() },
+            modified,
+            item_type,
+        });
+    }
+    result
+}
+
+/// Reads plain Unicode text (`CF_UNICODETEXT = 13`) from the Windows clipboard.
+pub fn get_clipboard_text() -> Option<String> {
+    const CF_UNICODETEXT: u32 = 13;
+    // SAFETY: Standard Win32 clipboard lock/unlock sequence.
+    unsafe {
+        if OpenClipboard(HWND::default()).is_err() {
+            return None;
+        }
+        let mut out = None;
+        if let Ok(handle) = GetClipboardData(CF_UNICODETEXT) {
+            let hglobal = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 && len < 256 * 1024 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                out = Some(String::from_utf16_lossy(slice));
+                let _ = GlobalUnlock(hglobal);
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+/// Writes plain Unicode text (`CF_UNICODETEXT = 13`) to the Windows clipboard.
+pub fn set_clipboard_text(text: &str) -> bool {
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+    // SAFETY: Allocates movable HGLOBAL, fills UTF-16LE NUL-terminated buffer, transfers to clipboard.
+    unsafe {
+        if OpenClipboard(HWND::default()).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
+            let _ = CloseClipboard();
+            return false;
+        };
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            let _ = CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(hmem);
+        let ok = SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0)).is_ok();
+        let _ = CloseClipboard();
+        ok
     }
 }

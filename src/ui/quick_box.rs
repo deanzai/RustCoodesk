@@ -21,7 +21,7 @@ use windows::Win32::Graphics::GdiPlus::{
     GdipDeleteStringFormat, GdipDisposeImage, GdipDrawImageRectI, GdipDrawLine, GdipDrawRectangle,
     GdipFillRectangle, GdipSetClipRect, GdipSetSmoothingMode, GdipSetTextRenderingHint, GpBitmap,
     GpBrush, GpFont, GpGraphics, GpImage, GpPen, GpSolidFill, GpStringFormat, RectF,
-    SmoothingModeHighQuality, Status, TextRenderingHintAntiAliasGridFit, UnitPixel,
+    SmoothingModeHighQuality, Status, TextRenderingHintAntiAlias, UnitPixel,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
@@ -78,6 +78,7 @@ pub struct QuickBoxWindow {
 }
 
 struct QuickBoxState {
+    text_renderer: Option<super::directwrite::TextRenderer>,
     config: QuickBoxConfig,
     edit_hwnd: HWND,
     font: HFONT,
@@ -159,7 +160,7 @@ impl QuickBoxWindow {
             let mut seb = std::ptr::null_mut();
             let mut hb = std::ptr::null_mut();
             let _ = GdipCreateSolidFill(0xFFF4_F7FA, &mut tb);
-            let _ = GdipCreateSolidFill(0xCC00_0000, &mut sb);
+            let _ = GdipCreateSolidFill(0x8000_0000, &mut sb);
             let _ = GdipCreateSolidFill(0x583B_82F6, &mut selb);
             let _ = GdipCreateSolidFill(0xF21A_335C, &mut seb);
             let _ = GdipCreateSolidFill(0x33FF_FFFF, &mut hb);
@@ -175,6 +176,7 @@ impl QuickBoxWindow {
         };
 
         let state = Rc::new(RefCell::new(QuickBoxState {
+            text_renderer: super::directwrite::TextRenderer::new().ok(),
             config: cfg.clone(),
             edit_hwnd: HWND::default(),
             font,
@@ -271,6 +273,7 @@ impl QuickBoxWindow {
 
         let win = Self { hwnd, state };
         win.apply_topmost(cfg.topmost);
+        crate::ui::gdi::apply_window_blur(hwnd, cfg.blur, 35);
         Some(win)
     }
 
@@ -292,6 +295,7 @@ impl QuickBoxWindow {
             refilter(&mut st);
         }
         self.apply_topmost(cfg.topmost);
+        crate::ui::gdi::apply_window_blur(self.hwnd, cfg.blur, 35);
         if unsafe { IsWindow(self.hwnd).as_bool() && IsWindowVisible(self.hwnd).as_bool() } {
             unsafe {
                 let _ = InvalidateRect(self.hwnd, None, false);
@@ -945,7 +949,7 @@ fn paint_quick_box(hwnd: HWND, state_rc: &Rc<RefCell<QuickBoxState>>) {
         let g2_ok = GdipCreateFromHDC(mem_dc, &mut g2) == Status(0) && !g2.is_null();
         if g2_ok {
             let _ = GdipSetSmoothingMode(g2, SmoothingModeHighQuality);
-            let _ = GdipSetTextRenderingHint(g2, TextRenderingHintAntiAliasGridFit);
+            let _ = GdipSetTextRenderingHint(g2, TextRenderingHintAntiAlias);
             let _ = GdipSetClipRect(
                 g2,
                 0.0,
@@ -988,14 +992,24 @@ fn paint_quick_box(hwnd: HWND, state_rc: &Rc<RefCell<QuickBoxState>>) {
                     let rw = (ir.right - ir.left - 4).max(12) as f32;
                     let label_top_off = 48;
                     let normal_label_h = ((ir.bottom - ir.top) - label_top_off - 4).max(14);
-                    let full_h = gdiplus_measure_text_height(
-                        g2,
-                        &item.display_name,
-                        rw,
-                        st.gp_font,
-                        st.gp_fmt,
-                    )
-                    .ceil() as i32;
+                    let full_h = st
+                        .text_renderer
+                        .as_ref()
+                        .and_then(|dw| {
+                            dw.measure(&item.display_name, "Microsoft YaHei UI", 14., Some(rw))
+                                .ok()
+                        })
+                        .map(|m| m.height)
+                        .unwrap_or_else(|| {
+                            gdiplus_measure_text_height(
+                                g2,
+                                &item.display_name,
+                                rw,
+                                st.gp_font,
+                                st.gp_fmt,
+                            )
+                        })
+                        .ceil() as i32;
                     if full_h > normal_label_h {
                         let exp_rc = fit_expanded_item_rect(
                             ir,
@@ -1118,7 +1132,7 @@ unsafe fn draw_quick_item(
                 );
             }
 
-            if let Some(bmp) = st.icons.get(&item.path) {
+            let paint = |bmp: &IconBitmap, ix, iy, width, height| {
                 const PIXEL_FORMAT_32BPP_PARGB: i32 = 0x000E_200B;
                 let mut gbmp: *mut GpBitmap = std::ptr::null_mut();
                 if GdipCreateBitmapFromScan0(
@@ -1131,15 +1145,49 @@ unsafe fn draw_quick_item(
                 ) == Status(0)
                     && !gbmp.is_null()
                 {
-                    let ix = ir.left + ((ir.right - ir.left) - 36) / 2;
-                    let iy = ir.top + 8;
-                    let _ = GdipDrawImageRectI(g2, gbmp as *mut GpImage, ix, iy, 36, 36);
+                    let status =
+                        GdipDrawImageRectI(g2, gbmp as *mut GpImage, ix, iy, width, height);
                     let _ = GdipDisposeImage(gbmp as *mut GpImage);
+                    return status == Status(0);
                 }
+                false
+            };
+            if let Some(bmp) = st.icons.get(&item.path) {
+                paint(
+                    bmp,
+                    ir.left + ((ir.right - ir.left) - 36) / 2,
+                    ir.top + 8,
+                    36,
+                    36,
+                );
             }
 
             let label_top = (ir.top + 48) as f32;
             let label_h = (ir.bottom - (ir.top + 48) - 4).max(14) as f32;
+            if let Some(bmp) = st.text_renderer.as_ref().and_then(|dw| {
+                dw.render(
+                    &item.display_name,
+                    "Microsoft YaHei UI",
+                    14.,
+                    (rw - 4.).max(12.),
+                    label_h,
+                    0xfff4f7fa,
+                    AlignH::Center,
+                    AlignV::Near,
+                    true,
+                    false,
+                )
+            }) {
+                if paint(
+                    &bmp,
+                    ir.left + 2,
+                    label_top as i32,
+                    bmp.width as i32,
+                    bmp.height as i32,
+                ) {
+                    return;
+                }
+            }
             gdiplus_draw_text_with_brushes(
                 g2,
                 &item.display_name,

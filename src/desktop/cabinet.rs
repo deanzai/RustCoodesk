@@ -312,28 +312,25 @@ pub fn scan_desktop_and_cabinet(layout: &CabinetLayout) -> DesktopAndCabinetSnap
     }
 }
 
-fn find_item_on_desktop(layout: &CabinetLayout, name: &str) -> Option<(PathBuf, CabinetScope)> {
-    if let Some(ref ud) = layout.user_desktop {
-        if let Some(found) = find_case_insensitive_child(ud, name) {
-            return Some((found, CabinetScope::User));
-        }
-    }
-    if let Some(ref pd) = layout.public_desktop {
-        if let Some(found) = find_case_insensitive_child(pd, name) {
-            return Some((found, CabinetScope::Public));
-        }
-    }
-    None
+fn is_shortcut(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
 }
 
-fn find_item_in_cabinet(layout: &CabinetLayout, name: &str) -> Option<(PathBuf, CabinetScope)> {
-    if let Some(found) = find_case_insensitive_child(&layout.cabinet_user, name) {
-        return Some((found, CabinetScope::User));
-    }
-    if let Some(found) = find_case_insensitive_child(&layout.cabinet_public, name) {
-        return Some((found, CabinetScope::Public));
-    }
-    None
+const SCOPES: [CabinetScope; 2] = [CabinetScope::User, CabinetScope::Public];
+
+// One shortcut in the box can represent two independent files on disk.
+fn cabinet_matches<'a>(
+    layout: &'a CabinetLayout,
+    name: &'a str,
+) -> impl Iterator<Item = (PathBuf, CabinetScope)> + 'a {
+    SCOPES
+        .into_iter()
+        .filter_map(move |scope| {
+            find_case_insensitive_child(layout.cabinet_dir_for(scope), name).map(|p| (p, scope))
+        })
+        .take(if is_shortcut(name) { 2 } else { 1 })
 }
 
 fn find_case_insensitive_child(dir: &Path, target_name: &str) -> Option<PathBuf> {
@@ -351,6 +348,28 @@ fn find_case_insensitive_child(dir: &Path, target_name: &str) -> Option<PathBuf>
     None
 }
 
+// Keep the portable launcher and its containing folder usable after organization.
+fn protects_launcher(src: &Path, exe: Option<&Path>) -> bool {
+    if src
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("rust-coodesk.exe"))
+    {
+        return true;
+    }
+    let Some(exe) = exe else { return false };
+    if exe.starts_with(src) {
+        return true;
+    }
+    if !src.is_dir()
+        && !src
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        return false;
+    }
+    matches!((src.canonicalize(), exe.canonicalize()), (Ok(path), Ok(app)) if app.starts_with(&path))
+}
+
 /// Ensures every item in `names` is physically moved from desktop into the hidden cabinet directory.
 /// Public desktop items needing elevation are batched into a single UAC prompt when `allow_uac` is true.
 /// Returns the lowercase filenames that actually reside in the cabinet after the operation.
@@ -364,44 +383,61 @@ pub fn ensure_items_in_cabinet(
     let mut ready: HashSet<String> = HashSet::new();
     let mut elevated_jobs: Vec<(String, MovePair)> = Vec::new();
     let mut seen_req: HashSet<String> = HashSet::new();
+    let exe = std::env::current_exe().ok();
 
     for raw_name in names {
         let key = raw_name.to_ascii_lowercase();
         if !seen_req.insert(key.clone()) {
             continue;
         }
-        if find_item_in_cabinet(layout, raw_name).is_some() {
+        let shortcut = is_shortcut(raw_name);
+        if !shortcut && cabinet_matches(layout, raw_name).next().is_some() {
             ready.insert(key);
             continue;
         }
-        let Some((src, scope)) = find_item_on_desktop(layout, raw_name) else {
-            continue;
-        };
-        let actual_name = src
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(raw_name.as_str())
-            .to_string();
-        let dst_dir = layout.cabinet_dir_for(scope);
-        let dst = unique_dest_path(dst_dir, &actual_name);
-
-        match move_entry_safe(&src, &dst) {
-            Ok(()) => {
-                ready.insert(key);
+        for scope in SCOPES {
+            let dst_dir = layout.cabinet_dir_for(scope);
+            if shortcut && find_case_insensitive_child(dst_dir, raw_name).is_some() {
+                ready.insert(key.clone());
+                continue;
             }
-            Err(e) => {
-                if scope == CabinetScope::Public
-                    && e.kind() == std::io::ErrorKind::PermissionDenied
-                    && allow_uac
-                {
-                    elevated_jobs.push((key, MovePair { src, dst }));
-                } else {
-                    crate::log_warn!(
-                        "Skip stowing '{}' ({:?}) into cabinet: {e}",
-                        src.display(),
-                        scope
-                    );
+            let Some(src) = layout
+                .desktop_dir_for(scope)
+                .and_then(|dir| find_case_insensitive_child(dir, raw_name))
+            else {
+                continue;
+            };
+            if protects_launcher(&src, exe.as_deref()) {
+                continue;
+            }
+            let actual_name = src
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(raw_name.as_str())
+                .to_string();
+            let dst = unique_dest_path(dst_dir, &actual_name);
+
+            match move_entry_safe(&src, &dst) {
+                Ok(()) => {
+                    ready.insert(key.clone());
                 }
+                Err(e) => {
+                    if scope == CabinetScope::Public
+                        && e.kind() == std::io::ErrorKind::PermissionDenied
+                        && allow_uac
+                    {
+                        elevated_jobs.push((key.clone(), MovePair { src, dst }));
+                    } else {
+                        crate::log_warn!(
+                            "Skip stowing '{}' ({:?}) into cabinet: {e}",
+                            src.display(),
+                            scope
+                        );
+                    }
+                }
+            }
+            if !shortcut {
+                break;
             }
         }
     }
@@ -433,7 +469,7 @@ pub fn stow_dropped_path_to_cabinet(
     src: &Path,
     allow_uac: bool,
 ) -> Option<String> {
-    if !src.exists() {
+    if !src.exists() || protects_launcher(src, std::env::current_exe().ok().as_deref()) {
         return None;
     }
     layout.ensure_cabinet_dirs();
@@ -458,6 +494,14 @@ pub fn stow_dropped_path_to_cabinet(
         CabinetScope::User
     };
     let name = src.file_name()?.to_str()?.to_string();
+    if is_shortcut(&name)
+        && src.parent() == layout.desktop_dir_for(scope).map(PathBuf::as_path)
+        && find_case_insensitive_child(layout.cabinet_dir_for(scope), &name).is_none()
+    {
+        ensure_items_in_cabinet(owner_hwnd, layout, std::slice::from_ref(&name), allow_uac);
+        return (!src.exists() && layout.cabinet_dir_for(scope).join(&name).exists())
+            .then_some(name);
+    }
     let dst = unique_dest_path(layout.cabinet_dir_for(scope), &name);
 
     match move_entry_safe(src, &dst) {
@@ -503,9 +547,10 @@ pub fn restore_cabinet_items_to_desktop(
 
     match names {
         Some(target_names) => {
+            let mut seen = HashSet::new();
             for name in target_names {
-                if let Some(found) = find_item_in_cabinet(layout, name) {
-                    candidates.push(found);
+                if seen.insert(name.to_ascii_lowercase()) {
+                    candidates.extend(cabinet_matches(layout, name));
                 }
             }
         }
@@ -574,6 +619,8 @@ pub fn restore_cabinet_items_to_desktop(
         }
     }
 
+    // A declined public move must not remove the remaining shortcut from its box.
+    restored.retain(|name| !is_shortcut(name) || cabinet_matches(layout, name).next().is_none());
     restored
 }
 
@@ -599,6 +646,103 @@ mod tests {
             cabinet_public: cp,
         };
         (base, layout)
+    }
+
+    #[test]
+    fn same_name_shortcuts_round_trip_both_origins_as_one_box_item() {
+        let (base, layout) = temp_layout("shortcut_pair");
+        let names = ["双份.LNK".to_owned(), "双份.lnk".to_owned()];
+        let user = layout.user_desktop.as_ref().unwrap().join(&names[0]);
+        let public = layout.public_desktop.as_ref().unwrap().join(&names[0]);
+        fs::write(&user, "personal").unwrap();
+        fs::write(&public, "shared").unwrap();
+        for targeted in [false, true] {
+            for _ in 0..2 {
+                let ready = ensure_items_in_cabinet(HWND::default(), &layout, &names, false);
+                assert_eq!(ready, HashSet::from([names[1].clone()]));
+                assert!(!user.exists() && !public.exists());
+                let snap = scan_desktop_and_cabinet(&layout);
+                assert_eq!(snap.in_cabinet.len(), 1);
+                assert_eq!(snap.in_cabinet[0].1, CabinetScope::User);
+            }
+            let result = restore_cabinet_items_to_desktop(
+                HWND::default(),
+                &layout,
+                targeted.then_some(names.as_slice()),
+                false,
+            );
+            assert_eq!(result, HashSet::from([names[1].clone()]));
+            assert_eq!(fs::read(&user).unwrap(), b"personal");
+            assert_eq!(fs::read(&public).unwrap(), b"shared");
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn public_shortcut_drop_pairs_only_shortcuts() {
+        let (base, layout) = temp_layout("shortcut_drop");
+        let user = layout.user_desktop.as_ref().unwrap();
+        let public = layout.public_desktop.as_ref().unwrap();
+        for dir in [user, public] {
+            fs::write(dir.join("app.lnk"), "shared target").unwrap();
+            fs::write(dir.join("note.txt"), "ordinary").unwrap();
+        }
+        let added =
+            stow_dropped_path_to_cabinet(HWND::default(), &layout, &public.join("app.lnk"), false);
+        assert_eq!(added.as_deref(), Some("app.lnk"));
+        assert!(layout.cabinet_user.join("app.lnk").exists());
+        assert!(layout.cabinet_public.join("app.lnk").exists());
+        ensure_items_in_cabinet(HWND::default(), &layout, &["note.txt".into()], false);
+        assert!(layout.cabinet_user.join("note.txt").exists());
+        assert!(public.join("note.txt").exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn stow_missing_shortcut_half_without_overwriting_existing_files() {
+        let (base, layout) = temp_layout("shortcut_partial");
+        let names = ["app.lnk".to_owned()];
+        let stored = layout.cabinet_user.join(&names[0]);
+        let user = layout.user_desktop.as_ref().unwrap().join(&names[0]);
+        let public = layout.public_desktop.as_ref().unwrap().join(&names[0]);
+        fs::write(&stored, "old").unwrap();
+        fs::write(&user, "new").unwrap();
+        fs::write(&public, "shared").unwrap();
+        ensure_items_in_cabinet(HWND::default(), &layout, &names, false);
+        assert!(!public.exists());
+        assert_eq!(fs::read(&stored).unwrap(), b"old");
+        assert_eq!(fs::read(&user).unwrap(), b"new");
+        restore_cabinet_items_to_desktop(HWND::default(), &layout, Some(&names), false);
+        assert_eq!(fs::read(&user).unwrap(), b"new");
+        assert_eq!(
+            fs::read(user.with_file_name("app (2).lnk")).unwrap(),
+            b"old"
+        );
+        assert_eq!(fs::read(&public).unwrap(), b"shared");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn launcher_stays_on_desktop_during_organization_and_drop() {
+        let (base, layout) = temp_layout("launcher");
+        let desktop = layout.user_desktop.as_ref().unwrap();
+        let name = "Rust-CooDesk.EXE";
+        let file = desktop.join(name);
+        fs::write(&file, "portable").unwrap();
+        fs::write(desktop.join("other.exe"), "other").unwrap();
+        let ready = ensure_items_in_cabinet(
+            HWND::default(),
+            &layout,
+            &[name.into(), "other.exe".into()],
+            false,
+        );
+        assert_eq!(ready, HashSet::from(["other.exe".to_owned()]));
+        assert!(stow_dropped_path_to_cabinet(HWND::default(), &layout, &file, false).is_none());
+        assert_eq!(fs::read_to_string(file).unwrap(), "portable");
+        let renamed = desktop.join("portable/app.exe");
+        assert!(protects_launcher(&renamed, Some(&renamed)));
+        assert!(protects_launcher(&desktop.join("portable"), Some(&renamed)));
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use chrono::{DateTime, Datelike, Duration, Local};
@@ -109,8 +110,28 @@ pub fn classify_item<'a>(
     rules: &'a [CategoryRule],
     organize_hidden: bool,
 ) -> Option<&'a CategoryRule> {
+    classify_item_with_options(item, rules, organize_hidden, false)
+}
+
+/// Returns the matching rule tag with optional folder-shortcut-as-folder treatment.
+pub fn classify_item_with_options<'a>(
+    item: &DesktopItem,
+    rules: &'a [CategoryRule],
+    organize_hidden: bool,
+    treat_folder_link_as_folder: bool,
+) -> Option<&'a CategoryRule> {
     if item.is_hidden && !organize_hidden {
         return None;
+    }
+    if treat_folder_link_as_folder
+        && !item.is_dir
+        && item.is_shortcut
+        && crate::desktop::shell::resolve_lnk_is_dir(&item.path)
+    {
+        let mut as_dir = item.clone();
+        as_dir.is_dir = true;
+        as_dir.is_shortcut = false;
+        return rules.iter().find(|rule| matches_rule(&as_dir, rule));
     }
     rules.iter().find(|rule| matches_rule(item, rule))
 }
@@ -218,6 +239,16 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 }
 
 pub fn sort_items(items: &mut [DesktopItem], kind: SortKind, asc: bool) {
+    let empty = HashMap::new();
+    sort_items_with_counts(items, kind, asc, &empty);
+}
+
+pub fn sort_items_with_counts(
+    items: &mut [DesktopItem],
+    kind: SortKind,
+    asc: bool,
+    open_counts: &HashMap<String, u32>,
+) {
     items.sort_by(|a, b| {
         // Keep ".." (return to parent) always first
         if a.name == ".." {
@@ -246,6 +277,18 @@ pub fn sort_items(items: &mut [DesktopItem], kind: SortKind, asc: bool) {
                 .modified
                 .cmp(&b.modified)
                 .then_with(|| natural_cmp(&a.display_name, &b.display_name)),
+            SortKind::OpenCount => {
+                let ca = open_counts
+                    .get(&a.name.to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or(0);
+                let cb = open_counts
+                    .get(&b.name.to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or(0);
+                ca.cmp(&cb)
+                    .then_with(|| natural_cmp(&a.display_name, &b.display_name))
+            }
         };
         if asc {
             ord

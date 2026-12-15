@@ -8,19 +8,20 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, VK_LMENU, VK_RMENU,
-    VK_SPACE,
+    GetAsyncKeyState, GetDoubleClickTime, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
+    MOD_ALT, MOD_CONTROL, VK_CONTROL, VK_LMENU, VK_MENU, VK_RMENU, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu,
-    GetCursorPos, PostMessageW, SetForegroundWindow, SetWindowsHookExW, TrackPopupMenu,
-    UnhookWindowsHookEx, HHOOK, HICON, ICONINFO, KBDLLHOOKSTRUCT, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSLLHOOKSTRUCT, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_SYSKEYDOWN,
-    WM_SYSKEYUP,
+    GetCursorPos, GetSystemMetrics, PostMessageW, SetForegroundWindow, SetWindowsHookExW,
+    TrackPopupMenu, UnhookWindowsHookEx, HHOOK, HICON, ICONINFO, KBDLLHOOKSTRUCT, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSLLHOOKSTRUCT, SM_CXDOUBLECLK, SM_CYDOUBLECLK,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::desktop::watcher::{WM_APP_DOUBLE_ALT, WM_APP_DOUBLE_CLICK_DESKTOP};
@@ -65,11 +66,35 @@ impl TrayIcon {
         Self { hwnd, hicon, added }
     }
 
+    pub fn show_balloon_tip(&self, title: &str, body: &str) {
+        if !self.added {
+            return;
+        }
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: 1,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_INFO,
+            ..Default::default()
+        };
+        for (i, ch) in title.encode_utf16().take(63).enumerate() {
+            nid.szInfoTitle[i] = ch;
+        }
+        for (i, ch) in body.encode_utf16().take(255).enumerate() {
+            nid.szInfo[i] = ch;
+        }
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
     pub fn show_menu(
         &self,
         boxes_visible: bool,
         peek_topmost: bool,
         quick_visible: bool,
+        show_text_box_entry: bool,
         dispatcher: &ActionDispatcher,
     ) {
         unsafe {
@@ -77,6 +102,9 @@ impl TrayIcon {
             let _ = AppendMenuW(menu, MF_STRING, 1, w!("整理桌面"));
             let _ = AppendMenuW(menu, MF_STRING, 2, w!("新建收纳盒子"));
             let _ = AppendMenuW(menu, MF_STRING, 3, w!("创建映射盒子..."));
+            if show_text_box_entry {
+                let _ = AppendMenuW(menu, MF_STRING, 13, w!("创建文本盒子"));
+            }
             let _ = AppendMenuW(menu, MF_STRING, 4, w!("开启最近文件盒子"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(
@@ -139,6 +167,7 @@ impl TrayIcon {
                 2 => dispatcher.dispatch(AppAction::CreateOrganizerBox),
                 3 => dispatcher.dispatch(AppAction::CreateMapBox),
                 4 => dispatcher.dispatch(AppAction::CreateRecentBox),
+                13 => dispatcher.dispatch(AppAction::CreateTextBox),
                 5 => dispatcher.dispatch(AppAction::ToggleShowBoxes),
                 6 => dispatcher.dispatch(AppAction::TogglePeekTopmost),
                 7 => dispatcher.dispatch(AppAction::ToggleQuickBox),
@@ -249,21 +278,39 @@ pub struct GlobalShortcutsAndHooks {
 }
 
 impl GlobalShortcutsAndHooks {
-    pub fn install(hwnd: HWND) -> Self {
+    pub fn install(hwnd: HWND, quick_spec: &str, peek_spec: &str, organize_spec: &str) -> Self {
         HOOK_TARGET_HWND.store(hwnd.0 as usize, Ordering::SeqCst);
         unsafe {
-            let _ = RegisterHotKey(hwnd, HOTKEY_ID_QUICK, MOD_ALT, VK_SPACE.0 as u32);
-            let _ = RegisterHotKey(hwnd, HOTKEY_ID_PEEK, MOD_ALT, b'D' as u32);
-            let _ = RegisterHotKey(hwnd, HOTKEY_ID_ORGANIZE, MOD_CONTROL | MOD_ALT, b'O' as u32);
             let kb_hook =
                 SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_kb_proc), None, 0).unwrap_or_default();
             let mouse_hook =
                 SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0).unwrap_or_default();
-            Self {
+            let inst = Self {
                 hwnd,
                 kb_hook,
                 mouse_hook,
-            }
+            };
+            inst.reload_hotkeys(quick_spec, peek_spec, organize_spec);
+            inst
+        }
+    }
+
+    pub fn reload_hotkeys(&self, quick_spec: &str, peek_spec: &str, organize_spec: &str) {
+        unsafe {
+            let _ = UnregisterHotKey(self.hwnd, HOTKEY_ID_QUICK);
+            let _ = UnregisterHotKey(self.hwnd, HOTKEY_ID_PEEK);
+            let _ = UnregisterHotKey(self.hwnd, HOTKEY_ID_ORGANIZE);
+
+            let (qm, qk) = crate::config::parse_hotkey(quick_spec)
+                .unwrap_or((MOD_ALT.0, VK_SPACE.0 as u32));
+            let (pm, pk) =
+                crate::config::parse_hotkey(peek_spec).unwrap_or((MOD_ALT.0, b'D' as u32));
+            let (om, ok) = crate::config::parse_hotkey(organize_spec)
+                .unwrap_or(((MOD_CONTROL | MOD_ALT).0, b'O' as u32));
+
+            let _ = RegisterHotKey(self.hwnd, HOTKEY_ID_QUICK, HOT_KEY_MODIFIERS(qm), qk);
+            let _ = RegisterHotKey(self.hwnd, HOTKEY_ID_PEEK, HOT_KEY_MODIFIERS(pm), pk);
+            let _ = RegisterHotKey(self.hwnd, HOTKEY_ID_ORGANIZE, HOT_KEY_MODIFIERS(om), ok);
         }
     }
 }
@@ -339,31 +386,46 @@ unsafe extern "system" fn ll_mouse_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
-    if code >= 0 && wparam.0 as u32 == WM_LBUTTONDOWN && lparam.0 != 0 {
-        unsafe {
-            let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-            let now = GetTickCount64();
-            let prev = LAST_CLICK_MS.swap(now, Ordering::Relaxed);
-            let px =
-                LAST_CLICK_X.swap(ms.pt.x as isize as usize, Ordering::Relaxed) as isize as i32;
-            let py =
-                LAST_CLICK_Y.swap(ms.pt.y as isize as usize, Ordering::Relaxed) as isize as i32;
-            let dbl = GetDoubleClickTime() as u64;
-            if now.saturating_sub(prev) <= dbl
-                && (ms.pt.x - px).abs() <= 4
-                && (ms.pt.y - py).abs() <= 4
-            {
-                LAST_CLICK_MS.store(0, Ordering::Relaxed);
-                let raw = HOOK_TARGET_HWND.load(Ordering::Relaxed);
-                if raw != 0 {
-                    let packed =
-                        ((ms.pt.y as i16 as u16 as usize) << 16) | (ms.pt.x as i16 as u16 as usize);
-                    let _ = PostMessageW(
-                        HWND(raw as *mut _),
-                        WM_APP_DOUBLE_CLICK_DESKTOP,
-                        WPARAM(packed),
-                        LPARAM(0),
-                    );
+    if code >= 0 {
+        let msg = wparam.0 as u32;
+        if msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
+            LAST_CLICK_MS.store(0, Ordering::Relaxed);
+        } else if msg == WM_LBUTTONDOWN && lparam.0 != 0 {
+            unsafe {
+                let any_modifier = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                if any_modifier {
+                    LAST_CLICK_MS.store(0, Ordering::Relaxed);
+                    return CallNextHookEx(None, code, wparam, lparam);
+                }
+
+                let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                let now = GetTickCount64();
+                let prev = LAST_CLICK_MS.swap(now, Ordering::Relaxed);
+                let px =
+                    LAST_CLICK_X.swap(ms.pt.x as isize as usize, Ordering::Relaxed) as isize as i32;
+                let py =
+                    LAST_CLICK_Y.swap(ms.pt.y as isize as usize, Ordering::Relaxed) as isize as i32;
+                let dbl = GetDoubleClickTime() as u64;
+                let max_dx = (GetSystemMetrics(SM_CXDOUBLECLK) / 2).max(6);
+                let max_dy = (GetSystemMetrics(SM_CYDOUBLECLK) / 2).max(6);
+                if now.saturating_sub(prev) <= dbl
+                    && (ms.pt.x - px).abs() <= max_dx
+                    && (ms.pt.y - py).abs() <= max_dy
+                {
+                    LAST_CLICK_MS.store(0, Ordering::Relaxed);
+                    let raw = HOOK_TARGET_HWND.load(Ordering::Relaxed);
+                    if raw != 0 {
+                        let packed = ((ms.pt.y as i16 as u16 as usize) << 16)
+                            | (ms.pt.x as i16 as u16 as usize);
+                        let _ = PostMessageW(
+                            HWND(raw as *mut _),
+                            WM_APP_DOUBLE_CLICK_DESKTOP,
+                            WPARAM(packed),
+                            LPARAM(0),
+                        );
+                    }
                 }
             }
         }

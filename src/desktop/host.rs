@@ -1,17 +1,26 @@
-use windows::core::{w, PCWSTR};
+use windows::core::{w, Interface, PCWSTR, VARIANT};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::UI::Accessibility::{
+    AccessibleObjectFromPoint, AccessibleObjectFromWindow, CUIAutomation, IAccessible,
+    IUIAutomation, UIA_GroupControlTypeId, UIA_ListControlTypeId, UIA_PaneControlTypeId,
+    UIA_WindowControlTypeId, ROLE_SYSTEM_CLIENT, ROLE_SYSTEM_GROUPING, ROLE_SYSTEM_LIST,
+    ROLE_SYSTEM_PANE, ROLE_SYSTEM_WINDOW,
+};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetSystemMetrics,
-    GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
-    SendMessageTimeoutW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_HWNDNEXT, GW_OWNER, HWND_BOTTOM,
-    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SMTO_NORMAL, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNA, SW_SHOWNOACTIVATE,
+    EnumWindows, FindWindowExW, FindWindowW, GetAncestor, GetClassNameW, GetCursorPos,
+    GetSystemMetrics, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    SendMessageTimeoutW, SetWindowPos, ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE,
+    GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+    OBJID_CLIENT, SMTO_NORMAL, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST,
 };
 
@@ -129,27 +138,247 @@ unsafe extern "system" fn enum_workerw_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     BOOL(1)
 }
 
-/// Checks whether a window handle belongs to the Windows desktop surface
-/// (`Progman`, `WorkerW`, `SHELLDLL_DefView`, or `SysListView32`).
-pub fn is_desktop_surface_hwnd(hwnd: HWND) -> bool {
+/// Result of hit-testing a screen coordinate on the Windows desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopPointHit {
+    NotDesktop,
+    DesktopIcon,
+    DesktopBlank,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopSurfaceKind {
+    NotDesktop,
+    DesktopListView,
+    DesktopBackground,
+}
+
+fn window_pid(hwnd: HWND) -> u32 {
     if hwnd.0.is_null() {
+        return 0;
+    }
+    let mut pid: u32 = 0;
+    // SAFETY: Standard Win32 thread/process ID query for a valid HWND.
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+/// Direct result from querying `SysListView32`'s own `IAccessible::accHitTest`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectHitTestOutcome {
+    BlankSelf,
+    IconChild,
+    OutsideOrEmpty,
+}
+
+fn is_desktop_workerw(hwnd: HWND, host_pid: u32) -> bool {
+    if hwnd.0.is_null() || host_pid == 0 {
         return false;
     }
-    // SAFETY: `IsWindow` and `GetClassNameW` are safe for any valid HWND.
+    // SAFETY: `GetWindowTextLengthW` and `window_class_name` are safe for valid HWNDs.
+    unsafe {
+        window_pid(hwnd) == host_pid
+            && GetWindowTextLengthW(hwnd) == 0
+            && window_class_name(hwnd) == "WorkerW"
+    }
+}
+
+fn classify_desktop_hwnd(hwnd: HWND, handles: DesktopShellHandles) -> DesktopSurfaceKind {
+    if hwnd.0.is_null() {
+        return DesktopSurfaceKind::NotDesktop;
+    }
+    // SAFETY: `IsWindow`, `GetAncestor`, `GetWindowTextLengthW`, and `window_class_name` are safe for valid HWNDs.
     unsafe {
         if !IsWindow(hwnd).as_bool() {
-            return false;
+            return DesktopSurfaceKind::NotDesktop;
         }
-        let mut buf = [0u16; 128];
-        let len = GetClassNameW(hwnd, &mut buf) as usize;
-        if len == 0 {
-            return false;
+        if !handles.list_view.0.is_null() && hwnd == handles.list_view {
+            return DesktopSurfaceKind::DesktopListView;
         }
-        let cls = String::from_utf16_lossy(&buf[..len]);
-        matches!(
-            cls.as_str(),
-            "SysListView32" | "SHELLDLL_DefView" | "WorkerW" | "Progman"
+        if (!handles.def_view.0.is_null() && hwnd == handles.def_view)
+            || (!handles.progman.0.is_null() && hwnd == handles.progman)
+            || (!handles.worker_w.0.is_null() && hwnd == handles.worker_w)
+        {
+            return DesktopSurfaceKind::DesktopBackground;
+        }
+
+        // Secondary monitors / wallpaper host WorkerW windows (and their child canvas layers)
+        // belong to Explorer and have no title.
+        let host_hwnd = if !handles.progman.0.is_null() {
+            handles.progman
+        } else {
+            handles.def_view
+        };
+        let host_pid = window_pid(host_hwnd);
+        if is_desktop_workerw(hwnd, host_pid) {
+            return DesktopSurfaceKind::DesktopBackground;
+        }
+
+        let root = GetAncestor(hwnd, GA_ROOT);
+        if !root.0.is_null()
+            && root != hwnd
+            && ((!handles.progman.0.is_null() && root == handles.progman)
+                || (!handles.worker_w.0.is_null() && root == handles.worker_w)
+                || is_desktop_workerw(root, host_pid))
+        {
+            return DesktopSurfaceKind::DesktopBackground;
+        }
+    }
+    DesktopSurfaceKind::NotDesktop
+}
+
+/// Checks whether a window handle belongs strictly to the real Windows desktop surface
+/// (`Progman`, desktop `WorkerW`, desktop `SHELLDLL_DefView`, or desktop `SysListView32`).
+pub fn is_desktop_surface_hwnd(hwnd: HWND) -> bool {
+    classify_desktop_hwnd(hwnd, find_desktop_handles(false)) != DesktopSurfaceKind::NotDesktop
+}
+
+/// Pure classifier combining MSAA (`child_id`, `accRole`) and UIA (`ControlType`) probe results
+/// on desktop `SysListView32` to distinguish desktop icons from blank desktop background.
+pub fn classify_listview_accessibility_hit(
+    msaa_probe: Option<(i32, Option<u32>)>,
+    uia_control_type: Option<i32>,
+) -> DesktopPointHit {
+    let (msaa_icon, msaa_blank) = match msaa_probe {
+        Some((child_id, role_opt)) => {
+            let is_container_role = |r: u32| {
+                matches!(
+                    r,
+                    ROLE_SYSTEM_LIST
+                        | ROLE_SYSTEM_CLIENT
+                        | ROLE_SYSTEM_WINDOW
+                        | ROLE_SYSTEM_PANE
+                        | ROLE_SYSTEM_GROUPING
+                )
+            };
+            let icon = child_id > 0 || role_opt.is_some_and(|r| !is_container_role(r));
+            let blank = child_id == 0 && role_opt.is_some_and(is_container_role);
+            (icon, blank)
+        }
+        None => (false, false),
+    };
+
+    let (uia_icon, uia_blank) = match uia_control_type {
+        Some(ct) => {
+            let blank = ct == UIA_ListControlTypeId.0
+                || ct == UIA_PaneControlTypeId.0
+                || ct == UIA_WindowControlTypeId.0
+                || ct == UIA_GroupControlTypeId.0;
+            (!blank, blank)
+        }
+        None => (false, false),
+    };
+
+    if msaa_icon || uia_icon {
+        DesktopPointHit::DesktopIcon
+    } else if msaa_blank || uia_blank {
+        DesktopPointHit::DesktopBlank
+    } else {
+        DesktopPointHit::NotDesktop
+    }
+}
+
+/// Combines direct `SysListView32` `accHitTest` with MSAA/UIA fallback probes.
+/// Trusting `BlankSelf` / `IconChild` avoids cross-monitor mixed-DPI UIA noise overriding SysListView32.
+pub fn classify_listview_hit_probes(
+    direct_hit: Option<DirectHitTestOutcome>,
+    msaa_probe: Option<(i32, Option<u32>)>,
+    uia_control_type: Option<i32>,
+) -> DesktopPointHit {
+    match direct_hit {
+        Some(DirectHitTestOutcome::IconChild) => DesktopPointHit::DesktopIcon,
+        Some(DirectHitTestOutcome::BlankSelf) => DesktopPointHit::DesktopBlank,
+        Some(DirectHitTestOutcome::OutsideOrEmpty) | None => {
+            classify_listview_accessibility_hit(msaa_probe, uia_control_type)
+        }
+    }
+}
+
+fn probe_listview_direct_acc_hittest(list_view: HWND, pt: POINT) -> Option<DirectHitTestOutcome> {
+    let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: Standard out-of-process MSAA query bound directly to `SysListView32` `OBJID_CLIENT`.
+    unsafe {
+        if AccessibleObjectFromWindow(
+            list_view,
+            OBJID_CLIENT.0 as u32,
+            &IAccessible::IID,
+            &mut raw,
         )
+        .is_err()
+            || raw.is_null()
+        {
+            return None;
+        }
+        let acc = IAccessible::from_raw(raw);
+        let var = acc.accHitTest(pt.x, pt.y).ok()?;
+        if var.is_empty() {
+            Some(DirectHitTestOutcome::OutsideOrEmpty)
+        } else if i32::try_from(&var) == Ok(0) {
+            Some(DirectHitTestOutcome::BlankSelf)
+        } else {
+            Some(DirectHitTestOutcome::IconChild)
+        }
+    }
+}
+
+fn probe_msaa_at_point(pt: POINT) -> Option<(i32, Option<u32>)> {
+    let mut acc: Option<IAccessible> = None;
+    let mut var_child = VARIANT::default();
+    // SAFETY: Standard out-of-process MSAA point query; caller lives on STA thread.
+    unsafe {
+        if AccessibleObjectFromPoint(pt, &mut acc, &mut var_child).is_err() {
+            return None;
+        }
+        let acc = acc?;
+        let child_id = i32::try_from(&var_child).unwrap_or(0);
+        let role_opt = acc
+            .get_accRole(&var_child)
+            .ok()
+            .and_then(|v| i32::try_from(&v).ok())
+            .and_then(|r| u32::try_from(r).ok());
+        Some((child_id, role_opt))
+    }
+}
+
+fn probe_uia_control_type_at_point(pt: POINT) -> Option<i32> {
+    // SAFETY: Short-lived local `IUIAutomation` COM instance drops before function returns.
+    unsafe {
+        let uia: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let elem = uia.ElementFromPoint(pt).ok()?;
+        let ct = elem.CurrentControlType().ok()?;
+        Some(ct.0)
+    }
+}
+
+/// Distinguishes whether a screen coordinate hits an actual desktop icon, blank desktop space,
+/// or a non-desktop window without injecting into `explorer.exe`.
+pub fn hit_test_desktop_point(pt: POINT) -> DesktopPointHit {
+    let target = unsafe { WindowFromPoint(pt) };
+    let handles = find_desktop_handles(false);
+    match classify_desktop_hwnd(target, handles) {
+        DesktopSurfaceKind::NotDesktop => DesktopPointHit::NotDesktop,
+        DesktopSurfaceKind::DesktopBackground => DesktopPointHit::DesktopBlank,
+        DesktopSurfaceKind::DesktopListView => {
+            if unsafe { !IsWindowVisible(target).as_bool() } {
+                return DesktopPointHit::DesktopBlank;
+            }
+            let direct = probe_listview_direct_acc_hittest(target, pt);
+            if matches!(
+                direct,
+                Some(DirectHitTestOutcome::BlankSelf | DirectHitTestOutcome::IconChild)
+            ) {
+                return classify_listview_hit_probes(direct, None, None);
+            }
+            let msaa = probe_msaa_at_point(pt);
+            if classify_listview_accessibility_hit(msaa, None) == DesktopPointHit::DesktopIcon {
+                return DesktopPointHit::DesktopIcon;
+            }
+            let uia = probe_uia_control_type_at_point(pt);
+            classify_listview_hit_probes(direct, msaa, uia)
+        }
     }
 }
 
@@ -220,8 +449,16 @@ unsafe fn is_visible_normal_app_window(hwnd: HWND) -> bool {
         if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return false;
         }
+        if has_owner(hwnd) {
+            return false;
+        }
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as usize;
         if (ex_style & (WS_EX_TOPMOST.0 as usize)) != 0 {
+            return false;
+        }
+        if (ex_style & (WS_EX_TOOLWINDOW.0 as usize)) != 0
+            && (ex_style & (WS_EX_NOACTIVATE.0 as usize)) != 0
+        {
             return false;
         }
         let mut rc = RECT::default();
@@ -235,7 +472,8 @@ unsafe fn is_visible_normal_app_window(hwnd: HWND) -> bool {
         !matches!(
             cls.as_str(),
             "RustCoodeskBoxWnd"
-                | "RustCoodeskQuickWnd"
+                | "RustCoodeskQuickBoxWnd"
+                | "RustCoodeskSettingsWnd"
                 | "RustCoodeskControllerWnd"
                 | "Progman"
                 | "WorkerW"
@@ -245,9 +483,30 @@ unsafe fn is_visible_normal_app_window(hwnd: HWND) -> bool {
     }
 }
 
+/// Strategy for placing desktop boxes along the Z-order without ever covering open applications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZOrderPlacement {
+    BelowNormalApps,
+    AboveEmptyDesktop,
+    Bottom,
+}
+
+/// Pure decision rule for desktop Z-order insertion:
+/// never promote to `HWND_TOP` when normal application windows exist.
+pub fn decide_z_order_placement(has_normal_apps: bool, has_desktop_host: bool) -> ZOrderPlacement {
+    if has_normal_apps {
+        ZOrderPlacement::BelowNormalApps
+    } else if has_desktop_host {
+        ZOrderPlacement::AboveEmptyDesktop
+    } else {
+        ZOrderPlacement::Bottom
+    }
+}
+
 struct DesktopZAnchor {
     candidates_above_desktop: Vec<HWND>,
-    fallback_anchor: HWND,
+    desktop_prev_window: Option<HWND>,
+    placement: ZOrderPlacement,
     seen_box_behind_desktop: bool,
     seen_box_above_app: bool,
 }
@@ -281,7 +540,7 @@ fn scan_desktop_z_anchor(box_hwnds: &[HWND]) -> DesktopZAnchor {
                     if first_desktop.is_none() {
                         first_desktop = Some(cur);
                     }
-                } else if first_desktop.is_none() && is_visible_normal_app_window(cur) {
+                } else if is_visible_normal_app_window(cur) {
                     if seen_any_box {
                         seen_box_above_app = true;
                     }
@@ -293,22 +552,39 @@ fn scan_desktop_z_anchor(box_hwnds: &[HWND]) -> DesktopZAnchor {
         }
     }
 
-    let fallback_anchor = if first_desktop.is_some() {
-        HWND_TOP
-    } else {
-        HWND_BOTTOM
-    };
+    let mut desktop_prev_window = None;
+    if let Some(desk) = first_desktop {
+        // SAFETY: Walks upward with `GW_HWNDPREV` skipping own box windows, bounded by 256 steps.
+        unsafe {
+            let mut prev = GetWindow(desk, GW_HWNDPREV).unwrap_or_default();
+            let mut steps = 0usize;
+            while !prev.0.is_null() && steps < 256 {
+                steps += 1;
+                if !box_hwnds.contains(&prev) {
+                    desktop_prev_window = Some(prev);
+                    break;
+                }
+                prev = GetWindow(prev, GW_HWNDPREV).unwrap_or_default();
+            }
+        }
+    }
+
+    let placement = decide_z_order_placement(
+        !candidates_above_desktop.is_empty(),
+        first_desktop.is_some(),
+    );
 
     DesktopZAnchor {
         candidates_above_desktop,
-        fallback_anchor,
+        desktop_prev_window,
+        placement,
         seen_box_behind_desktop,
         seen_box_above_app,
     }
 }
 
-/// Inserts `hwnd` after the lowest reachable normal application window above the desktop,
-/// falling back upward if a window rejects UIPI reordering, or to `fallback_anchor` if none.
+/// Inserts `hwnd` below the lowest reachable normal application window (or immediately above desktop
+/// wallpaper when no apps are open), never falling back to `HWND_TOP` while normal apps exist.
 unsafe fn set_window_below_candidates(
     hwnd: HWND,
     anchor: &DesktopZAnchor,
@@ -317,24 +593,49 @@ unsafe fn set_window_below_candidates(
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | extra_flags;
     // SAFETY: Caller verified `hwnd` is a valid window handle.
     unsafe {
-        for &cand in anchor.candidates_above_desktop.iter().rev() {
-            if SetWindowPos(hwnd, cand, 0, 0, 0, 0, flags).is_ok() {
-                return;
+        match anchor.placement {
+            ZOrderPlacement::BelowNormalApps => {
+                for &cand in anchor.candidates_above_desktop.iter().rev() {
+                    if cand != hwnd && SetWindowPos(hwnd, cand, 0, 0, 0, 0, flags).is_ok() {
+                        return;
+                    }
+                }
+                if let Some(prev) = anchor.desktop_prev_window {
+                    if prev != hwnd && SetWindowPos(hwnd, prev, 0, 0, 0, 0, flags).is_ok() {
+                        return;
+                    }
+                }
+                let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
+            }
+            ZOrderPlacement::AboveEmptyDesktop => {
+                if let Some(prev) = anchor.desktop_prev_window {
+                    if prev != hwnd && SetWindowPos(hwnd, prev, 0, 0, 0, 0, flags).is_ok() {
+                        return;
+                    }
+                }
+                let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, flags);
+            }
+            ZOrderPlacement::Bottom => {
+                let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
             }
         }
-        let _ = SetWindowPos(hwnd, anchor.fallback_anchor, 0, 0, 0, 0, flags);
     }
 }
 
-/// Returns the safest Win32 Z-order anchor (`last_normal_app` or `HWND_TOP`/`HWND_BOTTOM`)
+/// Returns the safest Win32 Z-order anchor (`last_normal_app`, `desktop_prev_window`, or `HWND_BOTTOM`)
 /// so desktop boxes stay **above** `Progman`/`WorkerW` wallpaper and **below** open apps.
 pub fn desktop_insert_after_hwnd() -> HWND {
     let anchor = scan_desktop_z_anchor(&[]);
-    anchor
-        .candidates_above_desktop
-        .last()
-        .copied()
-        .unwrap_or(anchor.fallback_anchor)
+    match anchor.placement {
+        ZOrderPlacement::BelowNormalApps => anchor
+            .candidates_above_desktop
+            .last()
+            .copied()
+            .or(anchor.desktop_prev_window)
+            .unwrap_or(HWND_BOTTOM),
+        ZOrderPlacement::AboveEmptyDesktop => anchor.desktop_prev_window.unwrap_or(HWND_TOP),
+        ZOrderPlacement::Bottom => HWND_BOTTOM,
+    }
 }
 
 /// Atomically reveals a box window directly at its desktop Z-order level without ever
@@ -439,7 +740,7 @@ pub fn sync_desktop_boxes_z_order(box_hwnds: &[HWND], show_boxes: bool, peek_top
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 restored_visibility = true;
             } else if !IsWindowVisible(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_SHOWNA);
+                show_desktop_box_no_activate(hwnd, peek_topmost);
                 restored_visibility = true;
             }
         }
@@ -803,5 +1104,111 @@ mod tests {
         assert!(x >= 0 && x + w <= dst.right);
         assert!(y >= 0 && y + h <= dst.bottom);
         assert!((w - 740).abs() <= 2);
+    }
+
+    #[test]
+    fn listview_hit_classifier_detects_icons_blank_and_inconclusive_cases() {
+        use windows::Win32::UI::Accessibility::{
+            UIA_EditControlTypeId, UIA_ListItemControlTypeId, ROLE_SYSTEM_LISTITEM,
+        };
+
+        // 1. MSAA child_id > 0 indicates direct icon child hit
+        assert_eq!(
+            classify_listview_accessibility_hit(Some((3, Some(ROLE_SYSTEM_LIST))), None),
+            DesktopPointHit::DesktopIcon
+        );
+        // 2. MSAA child_id == 0 with LISTITEM role indicates icon hit
+        assert_eq!(
+            classify_listview_accessibility_hit(Some((0, Some(ROLE_SYSTEM_LISTITEM))), None),
+            DesktopPointHit::DesktopIcon
+        );
+        // 3. MSAA reports blank container, but UIA spots icon / inline rename edit -> icon wins
+        assert_eq!(
+            classify_listview_accessibility_hit(
+                Some((0, Some(ROLE_SYSTEM_LIST))),
+                Some(UIA_ListItemControlTypeId.0)
+            ),
+            DesktopPointHit::DesktopIcon
+        );
+        assert_eq!(
+            classify_listview_accessibility_hit(
+                Some((0, Some(ROLE_SYSTEM_LIST))),
+                Some(UIA_EditControlTypeId.0)
+            ),
+            DesktopPointHit::DesktopIcon
+        );
+        // 4. Both MSAA and UIA confirm list/pane container -> blank desktop space
+        assert_eq!(
+            classify_listview_accessibility_hit(
+                Some((0, Some(ROLE_SYSTEM_LIST))),
+                Some(UIA_ListControlTypeId.0)
+            ),
+            DesktopPointHit::DesktopBlank
+        );
+        // 5. One probe fails while the other confirms container -> blank desktop space
+        assert_eq!(
+            classify_listview_accessibility_hit(None, Some(UIA_PaneControlTypeId.0)),
+            DesktopPointHit::DesktopBlank
+        );
+        assert_eq!(
+            classify_listview_accessibility_hit(Some((0, Some(ROLE_SYSTEM_CLIENT))), None),
+            DesktopPointHit::DesktopBlank
+        );
+        // 6. Both probes unavailable -> conservative NotDesktop (never hide accidentally)
+        assert_eq!(
+            classify_listview_accessibility_hit(None, None),
+            DesktopPointHit::NotDesktop
+        );
+    }
+
+    #[test]
+    fn direct_acc_hittest_takes_precedence_over_noisy_uia_on_multimonitor() {
+        // Direct accHitTest = BlankSelf must return DesktopBlank directly without falling through
+        // to mixed-DPI UIA noise; direct IconChild must always return DesktopIcon.
+        assert_eq!(
+            classify_listview_hit_probes(
+                Some(DirectHitTestOutcome::BlankSelf),
+                Some((0, Some(ROLE_SYSTEM_LIST))),
+                Some(UIA_GroupControlTypeId.0)
+            ),
+            DesktopPointHit::DesktopBlank
+        );
+        assert_eq!(
+            classify_listview_hit_probes(Some(DirectHitTestOutcome::IconChild), None, None),
+            DesktopPointHit::DesktopIcon
+        );
+        // OutsideOrEmpty / None falls back cleanly and recognizes grouping containers
+        assert_eq!(
+            classify_listview_hit_probes(
+                Some(DirectHitTestOutcome::OutsideOrEmpty),
+                Some((0, Some(ROLE_SYSTEM_GROUPING))),
+                Some(UIA_GroupControlTypeId.0)
+            ),
+            DesktopPointHit::DesktopBlank
+        );
+        assert_eq!(
+            classify_listview_hit_probes(None, None, None),
+            DesktopPointHit::NotDesktop
+        );
+    }
+
+    #[test]
+    fn z_order_placement_never_promotes_above_open_folder_apps() {
+        assert_eq!(
+            decide_z_order_placement(true, true),
+            ZOrderPlacement::BelowNormalApps
+        );
+        assert_eq!(
+            decide_z_order_placement(true, false),
+            ZOrderPlacement::BelowNormalApps
+        );
+        assert_eq!(
+            decide_z_order_placement(false, true),
+            ZOrderPlacement::AboveEmptyDesktop
+        );
+        assert_eq!(
+            decide_z_order_placement(false, false),
+            ZOrderPlacement::Bottom
+        );
     }
 }

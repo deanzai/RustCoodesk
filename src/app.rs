@@ -16,34 +16,34 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect,
-    KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, TranslateMessage,
-    WindowFromPoint, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_SWITCHEND, MSG, SW_HIDE, SW_SHOW,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
+    TranslateMessage, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_SWITCHEND, MSG, SW_HIDE,
+    SW_SHOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
 };
 
-use crate::config::{AppConfig, BoxSource, DeskBox};
+use crate::config::{AppConfig, BoxSource, DeskBox, TextNoteItem, TextRepeat};
 use crate::desktop::cabinet::{
     ensure_items_in_cabinet, restore_cabinet_items_to_desktop, scan_desktop_and_cabinet,
     stow_dropped_path_to_cabinet, CabinetLayout, CabinetScope,
 };
 use crate::desktop::host::{
-    clamp_box_to_work_area, current_display_environment, is_desktop_surface_hwnd,
-    primary_work_area, set_native_desktop_icons_visible, sync_desktop_boxes_z_order,
+    clamp_box_to_work_area, current_display_environment, hit_test_desktop_point, primary_work_area,
+    set_native_desktop_icons_visible, sync_desktop_boxes_z_order, DesktopPointHit,
 };
 use crate::desktop::shell::{
     browse_for_folder, create_new_folder, delete_to_recycle_bin, enumerate_folder_items,
-    move_items_to_dir, open_file_dialog, open_in_explorer, open_item, open_item_as_admin,
-    open_properties, public_desktop_dir, rename_item, save_file_dialog, user_desktop_dir,
-    IconBitmap, IconCache,
+    enumerate_recent_items, get_clipboard_text, move_items_to_dir, open_file_dialog,
+    open_in_explorer, open_item, open_item_as_admin, open_properties, public_desktop_dir,
+    rename_item, save_file_dialog, set_clipboard_text, user_desktop_dir, IconBitmap, IconCache,
 };
 use crate::desktop::watcher::{
     import_legacy_coodesker_rules, set_auto_start, FolderWatcherPool, WM_APP_DOUBLE_ALT,
     WM_APP_DOUBLE_CLICK_DESKTOP, WM_APP_FOREGROUND_CHANGED, WM_APP_FS_CHANGED,
 };
 use crate::logging;
-use crate::rules::{classify_item, sort_items, DesktopItem};
+use crate::rules::{classify_item_with_options, sort_items_with_counts, DesktopItem};
 use crate::ui::actions::{ActionDispatcher, AppAction, ItemMenuCmd, WM_APP_ACTION};
 use crate::ui::box_window::BoxWindow;
 use crate::ui::gdi::GdiPlusGuard;
@@ -60,6 +60,7 @@ const TIMER_RETRY_HIDE_ICONS: usize = 2;
 const TIMER_ZORDER_SETTLE: usize = 3;
 const TIMER_WATCHDOG_ZORDER: usize = 4;
 const TIMER_DISPLAY_CHANGE: usize = 5;
+const TIMER_REMINDER_CHECK: usize = 6;
 const CF_UNICODETEXT_VAL: u32 = 13;
 
 static CONTROLLER_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -81,7 +82,16 @@ pub fn run_app_ex(skip_startup_organize: bool) {
     let Some(_mutex) = crate::lifecycle::acquire_single_instance_mutex(
         crate::lifecycle::ORIGINAL_SINGLE_INSTANCE_MUTEX,
     ) else {
-        crate::log_info!("Another instance is already running, exiting.");
+        crate::log_info!("Another instance is already running, notifying user.");
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                HWND::default(),
+                w!("RustCoodesk 正在运行中 (*^_^*)\n请在右下角系统托盘图标或桌面盒子菜单中操作。"),
+                w!("RustCoodesk"),
+                windows::Win32::UI::WindowsAndMessaging::MB_OK
+                    | windows::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION,
+            );
+        }
         return;
     };
 
@@ -122,7 +132,12 @@ pub fn run_app_ex(skip_startup_organize: bool) {
     let _ = cfg.save();
 
     let tray = TrayIcon::create(controller_hwnd);
-    let _hooks = GlobalShortcutsAndHooks::install(controller_hwnd);
+    let hooks = GlobalShortcutsAndHooks::install(
+        controller_hwnd,
+        &cfg.quick_box.hotkey,
+        &cfg.advanced.peek_hotkey,
+        &cfg.advanced.organize_hotkey,
+    );
     let fg_hook = unsafe {
         SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
@@ -141,6 +156,7 @@ pub fn run_app_ex(skip_startup_organize: bool) {
         dispatcher,
         rx,
         tray,
+        hooks,
         box_windows: HashMap::new(),
         quick_box: None,
         settings_win: None,
@@ -148,6 +164,7 @@ pub fn run_app_ex(skip_startup_organize: bool) {
         watcher: FolderWatcherPool::new(controller_hwnd),
         cabinet_layout: CabinetLayout::live(),
         uac_declined_names: HashSet::new(),
+        map_nav_history: HashMap::new(),
         desktop_items: Vec::new(),
         peek_topmost: false,
         hide_retry_count: 0,
@@ -157,6 +174,9 @@ pub fn run_app_ex(skip_startup_organize: bool) {
     };
 
     state.cfg.general.hide_desktop_icons = false;
+    if state.cfg.general.force_show_desktop_icons_on_startup {
+        crate::log_info!("Forcing native desktop icons visible on startup per user setting");
+    }
     let _ = set_native_desktop_icons_visible(true);
     state.quick_box = QuickBoxWindow::create(state.cfg.quick_box.clone(), state.dispatcher.clone());
     if !state.cfg.general.show_boxes {
@@ -182,6 +202,7 @@ pub fn run_app_ex(skip_startup_organize: bool) {
     crate::log_info!("RustCoodesk message loop started");
     unsafe {
         let _ = SetTimer(controller_hwnd, TIMER_WATCHDOG_ZORDER, 650, None);
+        let _ = SetTimer(controller_hwnd, TIMER_REMINDER_CHECK, 15_000, None);
     }
     let mut msg = MSG::default();
     unsafe {
@@ -196,6 +217,7 @@ pub fn run_app_ex(skip_startup_organize: bool) {
         let _ = KillTimer(controller_hwnd, TIMER_WATCHDOG_ZORDER);
         let _ = KillTimer(controller_hwnd, TIMER_ZORDER_SETTLE);
         let _ = KillTimer(controller_hwnd, TIMER_DISPLAY_CHANGE);
+        let _ = KillTimer(controller_hwnd, TIMER_REMINDER_CHECK);
         if !fg_hook.0.is_null() {
             let _ = UnhookWinEvent(fg_hook);
         }
@@ -218,12 +240,15 @@ pub fn run_app_ex(skip_startup_organize: bool) {
     crate::log_info!("RustCoodesk exited cleanly");
 }
 
+type MapNavStacks = (Vec<Option<PathBuf>>, Vec<Option<PathBuf>>);
+
 struct AppRuntime {
     hwnd: HWND,
     cfg: AppConfig,
     dispatcher: ActionDispatcher,
     rx: Receiver<AppAction>,
     tray: TrayIcon,
+    hooks: GlobalShortcutsAndHooks,
     box_windows: HashMap<String, BoxWindow>,
     quick_box: Option<QuickBoxWindow>,
     settings_win: Option<SettingsWindow>,
@@ -231,6 +256,7 @@ struct AppRuntime {
     watcher: FolderWatcherPool,
     cabinet_layout: CabinetLayout,
     uac_declined_names: HashSet<String>,
+    map_nav_history: HashMap<String, MapNavStacks>,
     desktop_items: Vec<DesktopItem>,
     peek_topmost: bool,
     hide_retry_count: u8,
@@ -445,6 +471,353 @@ impl AppRuntime {
                 self.save_with_display_snapshot();
                 self.reload_all_views();
             }
+            AppAction::CreateTextBox => {
+                if let Some(title) =
+                    prompt_text(self.hwnd, "创建文本盒子", "请输入文本盒子名称:", "待办事项")
+                {
+                    let t = title.trim();
+                    if !t.is_empty() {
+                        let wa = primary_work_area();
+                        let id = self.cfg.alloc_box_id();
+                        let offset = ((self.cfg.boxes.len() % 5) as i32) * 28;
+                        let b = DeskBox::new_text_box(
+                            id,
+                            t.to_string(),
+                            wa.left + 120 + offset,
+                            wa.top + 120 + offset,
+                            320,
+                            300,
+                        );
+                        self.cfg.boxes.push(b);
+                        self.save_with_display_snapshot();
+                        self.reload_all_views();
+                    }
+                }
+            }
+            AppAction::TextNoteAdd { box_id } => {
+                if let Some(text) = prompt_text(self.hwnd, "新建文本", "请输入待办或笔记内容:", "")
+                {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        let now_ts = chrono::Local::now().timestamp_millis();
+                        if let Some(b) = self.cfg.boxes.iter_mut().find(|b| b.id == box_id) {
+                            if let Some(tab) = b.active_tab_mut() {
+                                if let BoxSource::TextBox { ref mut items } = tab.source {
+                                    items.push(TextNoteItem {
+                                        id: format!("note-{now_ts}-{}", items.len()),
+                                        text: trimmed.to_string(),
+                                        strikethrough: false,
+                                        remind_at: None,
+                                        repeat: TextRepeat::Once,
+                                        monthly_day: None,
+                                        created_at: now_ts,
+                                    });
+                                }
+                            }
+                        }
+                        let _ = self.cfg.save();
+                        self.reload_all_views();
+                    }
+                }
+            }
+            AppAction::TextNoteEdit { box_id, note_id } => {
+                let current_text = self
+                    .cfg
+                    .boxes
+                    .iter()
+                    .find(|b| b.id == box_id)
+                    .and_then(|b| b.active_tab_ref())
+                    .and_then(|t| match &t.source {
+                        BoxSource::TextBox { items } => items
+                            .iter()
+                            .find(|n| n.id == note_id)
+                            .map(|n| n.text.clone()),
+                        _ => None,
+                    });
+                if let Some(old_text) = current_text {
+                    if let Some(new_text) =
+                        prompt_text(self.hwnd, "编辑文本", "修改待办/笔记内容:", &old_text)
+                    {
+                        let trimmed = new_text.trim();
+                        if !trimmed.is_empty() {
+                            if let Some(b) = self.cfg.boxes.iter_mut().find(|b| b.id == box_id) {
+                                if let Some(tab) = b.active_tab_mut() {
+                                    if let BoxSource::TextBox { ref mut items } = tab.source {
+                                        if let Some(note) =
+                                            items.iter_mut().find(|n| n.id == note_id)
+                                        {
+                                            note.text = trimmed.to_string();
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = self.cfg.save();
+                            self.reload_all_views();
+                        }
+                    }
+                }
+            }
+            AppAction::TextNoteToggleStrike { box_id, note_id } => {
+                if let Some(b) = self.cfg.boxes.iter_mut().find(|b| b.id == box_id) {
+                    if let Some(tab) = b.active_tab_mut() {
+                        if let BoxSource::TextBox { ref mut items } = tab.source {
+                            if let Some(note) = items.iter_mut().find(|n| n.id == note_id) {
+                                note.strikethrough = !note.strikethrough;
+                            }
+                        }
+                    }
+                }
+                let _ = self.cfg.save();
+                self.reload_all_views();
+            }
+            AppAction::TextNoteDelete { box_id, note_id } => {
+                if let Some(b) = self.cfg.boxes.iter_mut().find(|b| b.id == box_id) {
+                    if let Some(tab) = b.active_tab_mut() {
+                        if let BoxSource::TextBox { ref mut items } = tab.source {
+                            items.retain(|n| n.id != note_id);
+                        }
+                    }
+                }
+                let _ = self.cfg.save();
+                self.reload_all_views();
+            }
+            AppAction::TextNoteSetReminder {
+                box_id,
+                note_id,
+                remind_at,
+                repeat,
+            } => {
+                if let Some(b) = self.cfg.boxes.iter_mut().find(|b| b.id == box_id) {
+                    if let Some(tab) = b.active_tab_mut() {
+                        if let BoxSource::TextBox { ref mut items } = tab.source {
+                            if let Some(note) = items.iter_mut().find(|n| n.id == note_id) {
+                                if note.remind_at != remind_at || note.repeat != repeat {
+                                    note.monthly_day = None;
+                                }
+                                note.remind_at = remind_at;
+                                note.repeat = repeat;
+                            }
+                        }
+                    }
+                }
+                let _ = self.cfg.save();
+                self.reload_all_views();
+            }
+            AppAction::TextNotePromptReminder { box_id, note_id } => {
+                let default_val = chrono::Local::now()
+                    .checked_add_signed(chrono::Duration::minutes(30))
+                    .unwrap_or_else(chrono::Local::now)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string();
+                let current_val = self
+                    .cfg
+                    .boxes
+                    .iter()
+                    .find(|b| b.id == box_id)
+                    .and_then(|b| b.active_tab_ref())
+                    .and_then(|t| match &t.source {
+                        BoxSource::TextBox { items } => {
+                            items.iter().find(|n| n.id == note_id).map(|n| {
+                                let t_str =
+                                    n.remind_at.clone().unwrap_or_else(|| default_val.clone());
+                                match n.repeat {
+                                    TextRepeat::Once => t_str,
+                                    TextRepeat::Daily => format!("{t_str} /每天"),
+                                    TextRepeat::Weekly => format!("{t_str} /每周"),
+                                    TextRepeat::Monthly => format!("{t_str} /每月"),
+                                }
+                            })
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(default_val);
+                if let Some(input) = prompt_text(
+                    self.hwnd,
+                    "设置提醒时间",
+                    "格式: YYYY-MM-DD HH:MM 或 HH:MM（可加 /每天 /每周 /每月，留空取消）:",
+                    &current_val,
+                ) {
+                    let trimmed = input.trim();
+                    if trimmed.is_empty() {
+                        self.handle_action(AppAction::TextNoteSetReminder {
+                            box_id,
+                            note_id,
+                            remind_at: None,
+                            repeat: TextRepeat::Once,
+                        });
+                    } else if let Some((normalized, repeat)) = parse_reminder_input(trimmed) {
+                        self.handle_action(AppAction::TextNoteSetReminder {
+                            box_id,
+                            note_id,
+                            remind_at: Some(normalized),
+                            repeat,
+                        });
+                    }
+                }
+            }
+            AppAction::TextNoteCopy { box_id, note_id } => {
+                if let Some(text) = self
+                    .cfg
+                    .boxes
+                    .iter()
+                    .find(|b| b.id == box_id)
+                    .and_then(|b| b.active_tab_ref())
+                    .and_then(|t| match &t.source {
+                        BoxSource::TextBox { items } => items
+                            .iter()
+                            .find(|n| n.id == note_id)
+                            .map(|n| n.text.clone()),
+                        _ => None,
+                    })
+                {
+                    let _ = set_clipboard_text(&text);
+                }
+            }
+            AppAction::TextNotePaste {
+                box_id,
+                merge_single,
+            } => {
+                if let Some(clip) = get_clipboard_text() {
+                    let now_ts = chrono::Local::now().timestamp_millis();
+                    let entries: Vec<String> = if merge_single {
+                        let merged = clip
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if merged.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![merged]
+                        }
+                    } else {
+                        clip.lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .map(String::from)
+                            .collect()
+                    };
+                    if !entries.is_empty() {
+                        if let Some(b) = self.cfg.boxes.iter_mut().find(|b| b.id == box_id) {
+                            if let Some(tab) = b.active_tab_mut() {
+                                if let BoxSource::TextBox { ref mut items } = tab.source {
+                                    for (i, line) in entries.into_iter().enumerate() {
+                                        items.push(TextNoteItem {
+                                            id: format!("note-{now_ts}-{i}-{}", items.len()),
+                                            text: line,
+                                            strikethrough: false,
+                                            remind_at: None,
+                                            repeat: TextRepeat::Once,
+                                            monthly_day: None,
+                                            created_at: now_ts,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        let _ = self.cfg.save();
+                        self.reload_all_views();
+                    }
+                }
+            }
+            AppAction::MapFolderBack { box_id } => {
+                let current_sub = self.current_map_subpath(&box_id);
+                let prev = {
+                    let entry = self.map_nav_history.entry(box_id.clone()).or_default();
+                    if let Some(p) = entry.0.pop() {
+                        entry.1.push(current_sub);
+                        Some(p)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(target_sub) = prev {
+                    self.set_map_subpath_no_history(&box_id, target_sub);
+                } else if let Some(Some(cur)) = Some(self.current_map_subpath(&box_id)) {
+                    let parent = cur
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|p| p.to_path_buf());
+                    self.set_map_subpath_no_history(&box_id, parent);
+                }
+            }
+            AppAction::MapFolderForward { box_id } => {
+                let current_sub = self.current_map_subpath(&box_id);
+                let next = {
+                    let entry = self.map_nav_history.entry(box_id.clone()).or_default();
+                    if let Some(n) = entry.1.pop() {
+                        entry.0.push(current_sub);
+                        Some(n)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(target_sub) = next {
+                    self.set_map_subpath_no_history(&box_id, target_sub);
+                }
+            }
+            AppAction::MapFolderReload { box_id: _ } => {
+                self.reload_all_views();
+            }
+            AppAction::MapFolderChangeDir { box_id } => {
+                if let Some(folder) = browse_for_folder(self.hwnd, "更换映射文件夹") {
+                    let new_title = folder
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("映射文件夹")
+                        .to_string();
+                    if let Some(b) = self.cfg.boxes.iter_mut().find(|b| b.id == box_id) {
+                        if let Some(tab) = b.active_tab_mut() {
+                            if let BoxSource::MapFolder {
+                                ref mut root_path,
+                                ref mut current_subpath,
+                            } = tab.source
+                            {
+                                *root_path = folder;
+                                *current_subpath = None;
+                                tab.title = new_title;
+                            }
+                        }
+                    }
+                    self.map_nav_history.remove(&box_id);
+                    let _ = self.cfg.save();
+                    self.sync_watchers();
+                    self.reload_all_views();
+                }
+            }
+            AppAction::OpenBoxThemeSettings { box_id: _ } => {
+                SettingsWindow::open_or_focus(
+                    &mut self.settings_win,
+                    &self.cfg,
+                    2,
+                    self.dispatcher.clone(),
+                );
+            }
+            AppAction::ExportRules => {
+                if let Some(dest) = save_file_dialog(
+                    self.hwnd,
+                    "导出整理规则备份文件",
+                    "rust-coodesk-rules.json",
+                    &[("整理规则备份文件 (*.json)", "*.json")],
+                ) {
+                    let _ = self.cfg.export_rules_to_file(&dest);
+                }
+            }
+            AppAction::ImportRules => {
+                if let Some(src) = open_file_dialog(
+                    self.hwnd,
+                    "导入整理规则备份文件",
+                    &[("整理规则备份文件 (*.json)", "*.json")],
+                ) {
+                    if self.cfg.import_rules_from_file(&src).is_ok() {
+                        self.organize_desktop();
+                        if let Some(ref sw) = self.settings_win {
+                            sw.refresh(&self.cfg, 1);
+                        }
+                    }
+                }
+            }
             AppAction::UpdateBoxGeometry {
                 box_id,
                 x,
@@ -509,8 +882,28 @@ impl AppRuntime {
                 }
                 self.reload_all_views();
             }
+            AppAction::PromptIconSize { box_id } => {
+                let Some(b) = self.cfg.boxes.iter().find(|b| b.id == box_id) else {
+                    return;
+                };
+                let mut input = b.icon_size.pixel_size().to_string();
+                let mut label = "图标边长（16–256 像素）";
+                while let Some(value) = prompt_text(self.hwnd, "自定义图标大小", label, &input)
+                {
+                    if let Ok(px @ 16..=256) = value.trim().parse::<i32>() {
+                        self.handle_action(AppAction::SetIconSize {
+                            box_id,
+                            size: crate::config::IconSize::from_pixels(px),
+                        });
+                        break;
+                    }
+                    input = value;
+                    label = "请输入 16 到 256 之间的整数";
+                }
+            }
             AppAction::SetIconSize { box_id, size } => {
                 if let Some(b) = self.cfg.boxes.iter_mut().find(|b| b.id == box_id) {
+                    b.view_mode = crate::config::ViewMode::Icon;
                     b.icon_size = size;
                     let _ = self.cfg.save();
                 }
@@ -549,6 +942,10 @@ impl AppRuntime {
                                 tab.title = trimmed.to_string();
                             }
                             let _ = self.cfg.save();
+                            if self.cfg.organize.reorganize_on_rename {
+                                self.organize_desktop_inner(false);
+                                return;
+                            }
                         }
                         self.reload_all_views();
                     }
@@ -655,19 +1052,13 @@ impl AppRuntime {
                 box_id,
                 new_subpath,
             } => {
-                if let Some(b) = self.cfg.boxes.iter_mut().find(|b| b.id == box_id) {
-                    if let Some(tab) = b.active_tab_mut() {
-                        if let BoxSource::MapFolder {
-                            ref mut current_subpath,
-                            ..
-                        } = tab.source
-                        {
-                            *current_subpath = new_subpath;
-                            let _ = self.cfg.save();
-                        }
-                    }
+                let old_sub = self.current_map_subpath(&box_id);
+                if old_sub != new_subpath {
+                    let entry = self.map_nav_history.entry(box_id.clone()).or_default();
+                    entry.0.push(old_sub);
+                    entry.1.clear();
                 }
-                self.reload_all_views();
+                self.set_map_subpath_no_history(&box_id, new_subpath);
             }
             AppAction::DropFilesToBox { box_id, files } => {
                 self.handle_drop_files(&box_id, &files);
@@ -697,7 +1088,12 @@ impl AppRuntime {
                         }
                     }
                 }
+                self.cfg.record_item_open(&path);
+                let _ = self.cfg.save();
                 open_item(self.hwnd, &path);
+                unsafe {
+                    let _ = SetTimer(self.hwnd, TIMER_ZORDER_SETTLE, 180, None);
+                }
             }
             AppAction::ItemCommand { cmd, box_id, paths } => {
                 self.handle_item_command(cmd, box_id, paths);
@@ -821,7 +1217,17 @@ impl AppRuntime {
                 let boot_changed = self.cfg.general.auto_start != new_cfg.general.auto_start;
                 let boxes_vis_changed = self.cfg.general.show_boxes != new_cfg.general.show_boxes;
                 let rules_changed = self.cfg.categories != new_cfg.categories;
+                let hotkeys_changed = self.cfg.quick_box.hotkey != new_cfg.quick_box.hotkey
+                    || self.cfg.advanced.peek_hotkey != new_cfg.advanced.peek_hotkey
+                    || self.cfg.advanced.organize_hotkey != new_cfg.advanced.organize_hotkey;
                 self.cfg = *new_cfg;
+                if hotkeys_changed {
+                    self.hooks.reload_hotkeys(
+                        &self.cfg.quick_box.hotkey,
+                        &self.cfg.advanced.peek_hotkey,
+                        &self.cfg.advanced.organize_hotkey,
+                    );
+                }
                 if boxes_vis_changed {
                     let target_show = self.cfg.general.show_boxes;
                     self.apply_show_boxes_state(target_show);
@@ -1032,7 +1438,7 @@ impl AppRuntime {
                 let _ = self.cfg.save();
                 self.reload_all_views();
             }
-            BoxSource::Recent => {}
+            BoxSource::Recent | BoxSource::TextBox { .. } => {}
         }
     }
 
@@ -1048,8 +1454,10 @@ impl AppRuntime {
         match cmd {
             ItemMenuCmd::Open => {
                 for path in &paths {
+                    self.cfg.record_item_open(path);
                     open_item(self.hwnd, path);
                 }
+                let _ = self.cfg.save();
             }
             ItemMenuCmd::OpenAsAdmin => {
                 if let Some(path) = paths.first() {
@@ -1106,6 +1514,10 @@ impl AppRuntime {
                                 }
                             }
                             let _ = self.cfg.save();
+                            if self.cfg.organize.reorganize_on_rename {
+                                self.organize_desktop_inner(false);
+                                return;
+                            }
                         }
                         self.reload_all_views();
                     }
@@ -1172,6 +1584,10 @@ impl AppRuntime {
     }
 
     fn organize_desktop_inner(&mut self, interactive_uac: bool) {
+        if self.netscreen_hidden {
+            self.netscreen_hidden = false;
+            let _ = set_native_desktop_icons_visible(true);
+        }
         if !self.cfg.general.show_boxes {
             self.cfg.general.show_boxes = true;
             self.cfg.general.hide_desktop_icons = false;
@@ -1224,10 +1640,11 @@ impl AppRuntime {
             {
                 continue;
             }
-            if let Some(rule) = classify_item(
+            if let Some(rule) = classify_item_with_options(
                 item,
                 &self.cfg.categories,
                 self.cfg.organize.organize_hidden_files,
+                self.cfg.organize.treat_folder_link_as_folder,
             ) {
                 if let Some(&(bi, ti)) = tag_targets.get(&rule.tag) {
                     to_stow.push(item.name.clone());
@@ -1294,11 +1711,6 @@ impl AppRuntime {
 
         let mut quick_items: Vec<DesktopItem> = self.desktop_items.clone();
         let mut quick_icons: HashMap<PathBuf, Arc<IconBitmap>> = HashMap::new();
-        for it in &quick_items {
-            if let Some(bmp) = self.icon_cache.get_or_load(&it.path, 48, it.is_dir) {
-                quick_icons.insert(it.path.clone(), bmp);
-            }
-        }
 
         let boxes_snapshot = self.cfg.boxes.clone();
         for b in boxes_snapshot {
@@ -1328,22 +1740,27 @@ impl AppRuntime {
                         }
                     }
                     BoxSource::Recent => {
-                        items = self.desktop_items.clone();
+                        let recent = enumerate_recent_items(40);
+                        items = if recent.is_empty() {
+                            self.desktop_items.clone()
+                        } else {
+                            recent
+                        };
                     }
+                    BoxSource::TextBox { .. } => {}
                 }
             }
 
-            sort_items(&mut items, b.sort_kind, b.sort_asc);
+            sort_items_with_counts(&mut items, b.sort_kind, b.sort_asc, &self.cfg.open_counts);
 
             let icon_px = match b.view_mode {
                 crate::config::ViewMode::Icon => b.icon_size.pixel_size(),
-                crate::config::ViewMode::List => 24,
+                crate::config::ViewMode::List => 22,
             };
             let mut icons = HashMap::new();
             for it in &items {
                 if let Some(bmp) = self.icon_cache.get_or_load(&it.path, icon_px, it.is_dir) {
-                    icons.insert(it.path.clone(), bmp.clone());
-                    quick_icons.entry(it.path.clone()).or_insert(bmp);
+                    icons.insert(it.path.clone(), bmp);
                 }
             }
 
@@ -1374,8 +1791,14 @@ impl AppRuntime {
         }
 
         if let Some(ref qb) = self.quick_box {
+            for it in &quick_items {
+                if let Some(bmp) = self.icon_cache.get_or_load(&it.path, 36, it.is_dir) {
+                    quick_icons.insert(it.path.clone(), bmp);
+                }
+            }
             qb.update_items(self.cfg.quick_box.clone(), quick_items, quick_icons);
         }
+        self.icon_cache.retain_in_use();
         if self.netscreen_hidden {
             for win in self.box_windows.values() {
                 win.set_visible(false);
@@ -1407,14 +1830,16 @@ impl AppRuntime {
     }
 
     fn on_double_click_desktop(&mut self, packed_xy: usize) {
-        if !self.cfg.general.double_click_hide_icons {
-            return;
-        }
         let x = (packed_xy & 0xFFFF) as i16 as i32;
         let y = ((packed_xy >> 16) & 0xFFFF) as i16 as i32;
 
-        // Ignore double-clicks inside our own box windows
+        // Only treat visible own windows (boxes or QuickBox) as blocking rects so hidden boxes
+        // in netscreen mode never create dead zones that block double-click wake-up.
+        let mut inside_visible_box = false;
         for win in self.box_windows.values() {
+            if unsafe { !IsWindowVisible(win.hwnd()).as_bool() } {
+                continue;
+            }
             let mut rc = RECT::default();
             if unsafe { GetWindowRect(win.hwnd(), &mut rc).is_ok() }
                 && x >= rc.left
@@ -1422,27 +1847,62 @@ impl AppRuntime {
                 && y >= rc.top
                 && y < rc.bottom
             {
-                return;
+                inside_visible_box = true;
+                break;
+            }
+        }
+        if !inside_visible_box {
+            if let Some(ref qb) = self.quick_box {
+                if qb.is_visible() {
+                    let mut rc = RECT::default();
+                    if unsafe { GetWindowRect(qb.hwnd(), &mut rc).is_ok() }
+                        && x >= rc.left
+                        && x < rc.right
+                        && y >= rc.top
+                        && y < rc.bottom
+                    {
+                        inside_visible_box = true;
+                    }
+                }
             }
         }
 
-        let target = unsafe { WindowFromPoint(POINT { x, y }) };
-        if !is_desktop_surface_hwnd(target) {
+        let hit = if !inside_visible_box && self.cfg.general.double_click_hide_icons {
+            hit_test_desktop_point(POINT { x, y })
+        } else {
+            DesktopPointHit::NotDesktop
+        };
+
+        let decision = decide_desktop_double_click(
+            self.cfg.general.double_click_hide_icons,
+            inside_visible_box,
+            hit,
+            self.netscreen_hidden,
+            self.cfg.general.show_boxes,
+        );
+        crate::log_info!(
+            "Desktop double-click at ({x},{y}) inside_box={inside_visible_box} hit={hit:?} toggle={} netscreen={}",
+            decision.should_toggle,
+            decision.next_netscreen_hidden
+        );
+        if !decision.should_toggle {
             return;
         }
 
         // Netscreen toggle: hides boxes + native SysListView32 (C) without moving cabinet files;
         // second double-click restores both boxes (A/B) and native desktop (C).
-        self.netscreen_hidden = !self.netscreen_hidden;
-        if self.netscreen_hidden {
+        self.peek_topmost = false;
+        self.netscreen_hidden = decision.next_netscreen_hidden;
+        if decision.next_netscreen_hidden {
             for win in self.box_windows.values() {
                 win.set_visible(false);
             }
             let _ = set_native_desktop_icons_visible(false);
         } else {
             let _ = set_native_desktop_icons_visible(true);
-            if self.cfg.general.show_boxes {
+            if decision.show_boxes_windows {
                 for win in self.box_windows.values() {
+                    win.set_peek_topmost(false);
                     win.set_visible(true);
                 }
                 self.sync_boxes_z_order();
@@ -1460,6 +1920,138 @@ impl AppRuntime {
             self.reload_all_views();
         }
     }
+
+    fn current_map_subpath(&self, box_id: &str) -> Option<PathBuf> {
+        self.cfg
+            .boxes
+            .iter()
+            .find(|b| b.id == box_id)
+            .and_then(|b| b.active_tab_ref())
+            .and_then(|t| match &t.source {
+                BoxSource::MapFolder {
+                    current_subpath, ..
+                } => current_subpath.clone(),
+                _ => None,
+            })
+    }
+
+    fn set_map_subpath_no_history(&mut self, box_id: &str, new_subpath: Option<PathBuf>) {
+        if let Some(b) = self.cfg.boxes.iter_mut().find(|b| b.id == box_id) {
+            if let Some(tab) = b.active_tab_mut() {
+                if let BoxSource::MapFolder {
+                    ref mut current_subpath,
+                    ..
+                } = tab.source
+                {
+                    *current_subpath = new_subpath;
+                    let _ = self.cfg.save();
+                }
+            }
+        }
+        self.reload_all_views();
+    }
+
+    fn check_text_reminders(&mut self) {
+        let now = chrono::Local::now().naive_local();
+        let mut fired: Vec<String> = Vec::new();
+        let mut changed = false;
+
+        for b in &mut self.cfg.boxes {
+            for tab in &mut b.tabs {
+                if let BoxSource::TextBox { ref mut items } = tab.source {
+                    for note in items.iter_mut() {
+                        let Some(ref rem_str) = note.remind_at else {
+                            continue;
+                        };
+                        let Ok(due) =
+                            chrono::NaiveDateTime::parse_from_str(rem_str, "%Y-%m-%d %H:%M")
+                        else {
+                            continue;
+                        };
+                        if now >= due {
+                            fired.push(note.text.clone());
+                            changed = true;
+                            note.remind_at =
+                                next_reminder(due, now, note.repeat, &mut note.monthly_day)
+                                    .map(|next| next.format("%Y-%m-%d %H:%M").to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        if changed {
+            let _ = self.cfg.save();
+            for text in fired {
+                self.tray.show_balloon_tip("您的事项到时间啦！", &text);
+            }
+            self.reload_all_views();
+        }
+    }
+}
+
+// Fire overdue reminders once, then advance directly to the next future occurrence.
+fn next_reminder(
+    due: chrono::NaiveDateTime,
+    now: chrono::NaiveDateTime,
+    repeat: TextRepeat,
+    monthly_day: &mut Option<u32>,
+) -> Option<chrono::NaiveDateTime> {
+    use chrono::{Datelike, Days, Months};
+    match repeat {
+        TextRepeat::Once => None,
+        TextRepeat::Daily | TextRepeat::Weekly => {
+            let step = if repeat == TextRepeat::Daily { 1 } else { 7 };
+            let days = (now - due).num_days();
+            due.checked_add_days(Days::new(((days / step + 1) * step) as u64))
+        }
+        TextRepeat::Monthly => {
+            let day = *monthly_day.get_or_insert(due.day());
+            let in_month = |first: chrono::NaiveDate| {
+                let last = first.checked_add_months(Months::new(1))?.pred_opt()?;
+                Some(
+                    first
+                        .with_day(day.clamp(1, last.day()))?
+                        .and_time(due.time()),
+                )
+            };
+            let first = now.date().with_day(1)?;
+            let candidate = in_month(first)?;
+            if candidate > now {
+                Some(candidate)
+            } else {
+                in_month(first.checked_add_months(Months::new(1))?)
+            }
+        }
+    }
+}
+
+fn parse_reminder_input(raw: &str) -> Option<(String, TextRepeat)> {
+    let mut repeat = TextRepeat::Once;
+    let mut time_part = raw.trim();
+    if let Some((left, right)) = raw.rsplit_once('/') {
+        time_part = left.trim();
+        let r = right.trim();
+        if r.contains("每天") || r.eq_ignore_ascii_case("daily") {
+            repeat = TextRepeat::Daily;
+        } else if r.contains("每周") || r.eq_ignore_ascii_case("weekly") {
+            repeat = TextRepeat::Weekly;
+        } else if r.contains("每月") || r.eq_ignore_ascii_case("monthly") {
+            repeat = TextRepeat::Monthly;
+        }
+    }
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(time_part, "%Y-%m-%d %H:%M") {
+        return Some((dt.format("%Y-%m-%d %H:%M").to_string(), repeat));
+    }
+    if let Ok(t) = chrono::NaiveTime::parse_from_str(time_part, "%H:%M") {
+        let today = chrono::Local::now().date_naive();
+        let mut dt = today.and_time(t);
+        if dt <= chrono::Local::now().naive_local() {
+            dt += chrono::Duration::days(1);
+        }
+        return Some((dt.format("%Y-%m-%d %H:%M").to_string(), repeat));
+    }
+    None
 }
 
 fn copy_text_to_clipboard(hwnd: HWND, text: &str) {
@@ -1628,6 +2220,10 @@ unsafe extern "system" fn controller_wndproc(
                 app.on_display_change();
                 return LRESULT(0);
             }
+            WM_TIMER if wparam.0 == TIMER_REMINDER_CHECK => {
+                app.check_text_reminders();
+                return LRESULT(0);
+            }
             WM_APP_DOUBLE_ALT => {
                 if app.cfg.quick_box.enabled && app.cfg.quick_box.double_alt_toggle {
                     app.handle_action(AppAction::ToggleQuickBox);
@@ -1674,6 +2270,7 @@ unsafe extern "system" fn controller_wndproc(
                         app.cfg.general.show_boxes,
                         app.peek_topmost,
                         qb_vis,
+                        app.cfg.advanced.show_text_box_entry,
                         &app.dispatcher,
                     );
                 } else if mouse_msg == WM_LBUTTONUP {
@@ -1703,6 +2300,42 @@ pub struct DoubleClickToggleState {
     pub hide_desktop_icons: bool,
     pub restore_native_icons_on_unhide: bool,
     pub native_icons_visible: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesktopDoubleClickDecision {
+    pub should_toggle: bool,
+    pub next_netscreen_hidden: bool,
+    pub show_boxes_windows: bool,
+    pub show_native_desktop_icons: bool,
+}
+
+/// Evaluates how a desktop double-click should behave across states:
+/// - double-clicking a desktop icon, a visible box, or another application never toggles netscreen;
+/// - double-clicking blank desktop space toggles netscreen while respecting `show_boxes_cfg`.
+pub fn decide_desktop_double_click(
+    enabled: bool,
+    inside_visible_box: bool,
+    hit: DesktopPointHit,
+    netscreen_hidden: bool,
+    show_boxes_cfg: bool,
+) -> DesktopDoubleClickDecision {
+    if !enabled || inside_visible_box || hit != DesktopPointHit::DesktopBlank {
+        return DesktopDoubleClickDecision {
+            should_toggle: false,
+            next_netscreen_hidden: netscreen_hidden,
+            show_boxes_windows: show_boxes_cfg && !netscreen_hidden,
+            show_native_desktop_icons: !netscreen_hidden,
+        };
+    }
+
+    let next_hidden = !netscreen_hidden;
+    DesktopDoubleClickDecision {
+        should_toggle: true,
+        next_netscreen_hidden: next_hidden,
+        show_boxes_windows: !next_hidden && show_boxes_cfg,
+        show_native_desktop_icons: !next_hidden,
+    }
 }
 
 /// Computes box visibility toggle state under per-icon cabinet separation:
@@ -1801,5 +2434,126 @@ mod tests {
         cfg.add_desktop_pinned("StayB.lnk");
         cfg.clear_desktop_pinned();
         assert!(cfg.desktop_pinned_items.is_empty());
+    }
+
+    #[test]
+    fn desktop_double_click_respects_all_states() {
+        // 1. Double-click on a desktop icon opens the app without hiding icons/boxes
+        let on_icon =
+            decide_desktop_double_click(true, false, DesktopPointHit::DesktopIcon, false, true);
+        assert!(!on_icon.should_toggle);
+        assert!(!on_icon.next_netscreen_hidden);
+        assert!(on_icon.show_boxes_windows);
+        assert!(on_icon.show_native_desktop_icons);
+
+        // 2. Double-click inside a visible organizer box (collapse/open item) never toggles netscreen
+        let in_box =
+            decide_desktop_double_click(true, true, DesktopPointHit::DesktopBlank, false, true);
+        assert!(!in_box.should_toggle);
+        assert!(in_box.show_boxes_windows);
+
+        // 3. Double-click in another application / File Explorer never triggers netscreen
+        let other_app =
+            decide_desktop_double_click(true, false, DesktopPointHit::NotDesktop, false, true);
+        assert!(!other_app.should_toggle);
+        assert!(other_app.show_boxes_windows);
+
+        // 4. Normal visible state + double-click on blank desktop -> enters netscreen (hides boxes & C)
+        let hide =
+            decide_desktop_double_click(true, false, DesktopPointHit::DesktopBlank, false, true);
+        assert!(hide.should_toggle);
+        assert!(hide.next_netscreen_hidden);
+        assert!(!hide.show_boxes_windows);
+        assert!(!hide.show_native_desktop_icons);
+
+        // 5. Netscreen active + double-click anywhere on blank desktop (even over hidden box rect) -> restores boxes & C
+        let wake =
+            decide_desktop_double_click(true, false, DesktopPointHit::DesktopBlank, true, true);
+        assert!(wake.should_toggle);
+        assert!(!wake.next_netscreen_hidden);
+        assert!(wake.show_boxes_windows);
+        assert!(wake.show_native_desktop_icons);
+
+        // 6. Boxes turned off by user (show_boxes_cfg = false): toggles only native icons without popping boxes back
+        let hide_native_only =
+            decide_desktop_double_click(true, false, DesktopPointHit::DesktopBlank, false, false);
+        assert!(hide_native_only.should_toggle);
+        assert!(hide_native_only.next_netscreen_hidden);
+        assert!(!hide_native_only.show_boxes_windows);
+        assert!(!hide_native_only.show_native_desktop_icons);
+
+        let show_native_only =
+            decide_desktop_double_click(true, false, DesktopPointHit::DesktopBlank, true, false);
+        assert!(show_native_only.should_toggle);
+        assert!(!show_native_only.next_netscreen_hidden);
+        assert!(!show_native_only.show_boxes_windows);
+        assert!(show_native_only.show_native_desktop_icons);
+
+        // 7. Feature disabled in settings -> double-click on blank desktop never toggles
+        let disabled =
+            decide_desktop_double_click(false, false, DesktopPointHit::DesktopBlank, false, true);
+        assert!(!disabled.should_toggle);
+    }
+
+    #[test]
+    fn monthly_reminders_preserve_day_across_short_months_and_restart() {
+        let dt = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap();
+        let mut note: TextNoteItem =
+            serde_json::from_str(r#"{"id":"1","text":"test","repeat":"Monthly"}"#).unwrap();
+        let jan = dt("2028-01-31 08:20");
+        let feb = next_reminder(jan, jan, note.repeat, &mut note.monthly_day).unwrap();
+        assert_eq!(feb, dt("2028-02-29 08:20"));
+        let mut saved: TextNoteItem =
+            serde_json::from_str(&serde_json::to_string(&note).unwrap()).unwrap();
+        assert_eq!(
+            next_reminder(feb, feb, saved.repeat, &mut saved.monthly_day),
+            Some(dt("2028-03-31 08:20"))
+        );
+        assert_eq!(
+            next_reminder(
+                feb,
+                dt("2029-02-01 00:00"),
+                saved.repeat,
+                &mut saved.monthly_day
+            ),
+            Some(dt("2029-02-28 08:20"))
+        );
+    }
+
+    #[test]
+    fn missed_reminders_skip_past_occurrences() {
+        let dt = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap();
+        let due = dt("2026-12-01 09:00");
+        let now = dt("2027-01-05 09:00");
+        assert_eq!(next_reminder(due, now, TextRepeat::Once, &mut None), None);
+        assert_eq!(
+            next_reminder(due, now, TextRepeat::Daily, &mut None),
+            Some(dt("2027-01-06 09:00"))
+        );
+        assert_eq!(
+            next_reminder(due, now, TextRepeat::Weekly, &mut None),
+            Some(dt("2027-01-12 09:00"))
+        );
+        assert_eq!(
+            next_reminder(due, now, TextRepeat::Monthly, &mut None),
+            Some(dt("2027-02-01 09:00"))
+        );
+    }
+
+    #[test]
+    fn reminder_input_parser_handles_datetime_and_repeat() {
+        assert_eq!(
+            parse_reminder_input("2026-12-13 18:30 /每天"),
+            Some(("2026-12-13 18:30".to_string(), TextRepeat::Daily))
+        );
+        assert_eq!(
+            parse_reminder_input("2026-12-20 09:15 /每周"),
+            Some(("2026-12-20 09:15".to_string(), TextRepeat::Weekly))
+        );
+        assert_eq!(
+            parse_reminder_input("2026-12-25 10:00"),
+            Some(("2026-12-25 10:00".to_string(), TextRepeat::Once))
+        );
+        assert_eq!(parse_reminder_input("invalid"), None);
     }
 }

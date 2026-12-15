@@ -45,6 +45,43 @@ pub enum SortKind {
     Size,
     ItemType,
     ModifiedTime,
+    OpenCount,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TextRepeat {
+    #[default]
+    Once,
+    Daily,
+    Weekly,
+    Monthly,
+}
+
+impl TextRepeat {
+    pub fn label(self) -> &'static str {
+        match self {
+            TextRepeat::Once => "单次",
+            TextRepeat::Daily => "每天",
+            TextRepeat::Weekly => "每周",
+            TextRepeat::Monthly => "每月",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextNoteItem {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub strikethrough: bool,
+    #[serde(default)]
+    pub remind_at: Option<String>,
+    #[serde(default)]
+    pub repeat: TextRepeat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_day: Option<u32>,
+    #[serde(default)]
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -60,23 +97,31 @@ pub enum IconSize {
     #[default]
     Medium,
     Small,
+    Pixels(u16),
 }
 
 impl IconSize {
+    pub fn from_pixels(px: i32) -> Self {
+        match px {
+            64 => Self::Large,
+            48 => Self::Medium,
+            32 => Self::Small,
+            _ => Self::Pixels(px.clamp(16, 256) as u16),
+        }
+    }
+
     pub fn pixel_size(self) -> i32 {
         match self {
-            IconSize::Large => 48,
-            IconSize::Medium => 36,
-            IconSize::Small => 24,
+            IconSize::Large => 64,
+            IconSize::Medium => 48,
+            IconSize::Small => 32,
+            IconSize::Pixels(px) => i32::from(px).clamp(16, 256),
         }
     }
 
     pub fn cell_size(self) -> (i32, i32) {
-        match self {
-            IconSize::Large => (92, 96),
-            IconSize::Medium => (78, 82),
-            IconSize::Small => (64, 68),
-        }
+        let px = self.pixel_size();
+        ((px + 32).max(64), px + 48)
     }
 }
 
@@ -175,6 +220,26 @@ pub struct BoxTheme {
     pub show_lnk_arrow: bool,
     pub only_icon: bool,
     pub bk_image: String,
+    #[serde(default = "default_corner_radius")]
+    pub corner_radius: i32,
+    #[serde(default = "default_icon_spacing")]
+    pub icon_spacing_x: i32,
+    #[serde(default = "default_icon_spacing")]
+    pub icon_spacing_y: i32,
+    #[serde(default)]
+    pub selection_light_theme: bool,
+    #[serde(default = "default_true_flag")]
+    pub show_folder_icon: bool,
+    #[serde(default = "default_true_flag")]
+    pub title_aligned_with_label: bool,
+}
+
+fn default_corner_radius() -> i32 {
+    10
+}
+
+fn default_icon_spacing() -> i32 {
+    6
 }
 
 impl Default for BoxTheme {
@@ -198,12 +263,18 @@ impl Default for BoxTheme {
             tab_font_color: 0xE6ECF5,
             tab_font_shadow: true,
             icon_font_name: "Microsoft YaHei UI".to_string(),
-            icon_font_size: 12,
+            icon_font_size: 13,
             icon_font_color: 0xFFFFFF,
             icon_font_shadow: true,
             show_lnk_arrow: true,
             only_icon: false,
             bk_image: String::new(),
+            corner_radius: 10,
+            icon_spacing_x: 6,
+            icon_spacing_y: 6,
+            selection_light_theme: false,
+            show_folder_icon: true,
+            title_aligned_with_label: true,
         }
     }
 }
@@ -221,8 +292,13 @@ pub enum BoxSource {
         root_path: PathBuf,
         current_subpath: Option<PathBuf>,
     },
-    /// Recently modified items across desktop
+    /// Recently modified items across desktop or Windows Recent
     Recent,
+    /// Text/Todo note box with strikethrough and reminders (Coodesker 2.2.x)
+    TextBox {
+        #[serde(default)]
+        items: Vec<TextNoteItem>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,6 +451,40 @@ impl DeskBox {
             theme_override: None,
         }
     }
+
+    pub fn new_text_box(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Self {
+        let id = id.into();
+        let title = title.into();
+        Self {
+            id: id.clone(),
+            x,
+            y,
+            width,
+            height,
+            collapsed: false,
+            pinned_expanded: false,
+            locked: false,
+            view_mode: ViewMode::List,
+            icon_size: IconSize::Medium,
+            sort_kind: SortKind::Name,
+            sort_asc: true,
+            group_by_time: false,
+            active_tab: 0,
+            tabs: vec![BoxTab {
+                id: format!("{id}-tab0"),
+                title,
+                source: BoxSource::TextBox { items: Vec::new() },
+            }],
+            theme_override: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -387,6 +497,8 @@ pub struct GeneralConfig {
     pub double_click_hide_icons: bool,
     pub hide_desktop_icons: bool,
     pub show_boxes: bool,
+    #[serde(default)]
+    pub force_show_desktop_icons_on_startup: bool,
 }
 
 impl Default for GeneralConfig {
@@ -400,6 +512,7 @@ impl Default for GeneralConfig {
             double_click_hide_icons: true,
             hide_desktop_icons: false,
             show_boxes: true,
+            force_show_desktop_icons_on_startup: false,
         }
     }
 }
@@ -412,6 +525,8 @@ pub struct OrganizeConfig {
     pub auto_arrange_on_startup: bool,
     pub realtime_arrange: bool,
     pub arrange_map_boxes: bool,
+    #[serde(default)]
+    pub treat_folder_link_as_folder: bool,
 }
 
 impl Default for OrganizeConfig {
@@ -423,6 +538,7 @@ impl Default for OrganizeConfig {
             auto_arrange_on_startup: true,
             realtime_arrange: false,
             arrange_map_boxes: false,
+            treat_folder_link_as_folder: false,
         }
     }
 }
@@ -475,6 +591,8 @@ pub struct AdvancedConfig {
     pub use_native_menu: bool,
     #[serde(default = "default_true_flag")]
     pub offline_activated: bool,
+    #[serde(default = "default_true_flag")]
+    pub show_text_box_entry: bool,
 }
 
 fn default_true_flag() -> bool {
@@ -492,6 +610,7 @@ impl Default for AdvancedConfig {
             handle_display_change: true,
             use_native_menu: false,
             offline_activated: true,
+            show_text_box_entry: true,
         }
     }
 }
@@ -502,6 +621,12 @@ pub struct LayoutBackupConfig {
     pub daily_auto_backup: bool,
     pub auto_load_on_corruption: bool,
     pub last_auto_backup_date: String,
+    #[serde(default = "default_backup_keep_days")]
+    pub backup_keep_days: u32,
+}
+
+fn default_backup_keep_days() -> u32 {
+    7
 }
 
 impl Default for LayoutBackupConfig {
@@ -511,6 +636,7 @@ impl Default for LayoutBackupConfig {
             daily_auto_backup: true,
             auto_load_on_corruption: true,
             last_auto_backup_date: String::new(),
+            backup_keep_days: 7,
         }
     }
 }
@@ -583,6 +709,9 @@ pub struct AppConfig {
     /// File names explicitly kept/pinned on the native desktop (never auto-swept into boxes).
     #[serde(default)]
     pub desktop_pinned_items: Vec<String>,
+    /// File open counts keyed by lowercased file name or path (for SortKind::OpenCount).
+    #[serde(default)]
+    pub open_counts: HashMap<String, u32>,
 }
 
 impl Default for AppConfig {
@@ -602,6 +731,7 @@ impl Default for AppConfig {
             active_display_profile: String::new(),
             display_layouts: HashMap::new(),
             desktop_pinned_items: Vec::new(),
+            open_counts: HashMap::new(),
         }
     }
 }
@@ -738,7 +868,8 @@ impl AppConfig {
 
         if !manual {
             self.layout.last_auto_backup_date = now.format("%Y-%m-%d").to_string();
-            self.prune_auto_backups(7)?;
+            let keep = self.layout.backup_keep_days.clamp(1, 365) as usize;
+            self.prune_auto_backups(keep)?;
         }
 
         Ok(LayoutEntry {
@@ -1063,6 +1194,109 @@ impl AppConfig {
     pub fn clear_desktop_pinned(&mut self) {
         self.desktop_pinned_items.clear();
     }
+
+    pub fn record_item_open(&mut self, path: &Path) {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            let key = name.to_ascii_lowercase();
+            let entry = self.open_counts.entry(key).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
+    pub fn item_open_count(&self, name: &str) -> u32 {
+        self.open_counts
+            .get(&name.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn export_rules_to_file(&self, dest: &Path) -> Result<(), ConfigError> {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(&self.categories)?;
+        fs::write(dest, json)?;
+        Ok(())
+    }
+
+    pub fn import_rules_from_file(&mut self, src: &Path) -> Result<usize, ConfigError> {
+        self.import_rules_to_config(src, &Self::config_path())
+    }
+
+    fn import_rules_to_config(&mut self, src: &Path, config: &Path) -> Result<usize, ConfigError> {
+        let raw = fs::read_to_string(src)?;
+        let imported: Vec<CategoryRule> = serde_json::from_str(&raw)?;
+        if imported.is_empty() {
+            return Err(ConfigError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "规则文件为空",
+            )));
+        }
+        let count = imported.len();
+        self.categories = imported;
+        self.save_to_path(config)?;
+        Ok(count)
+    }
+}
+
+/// Parses a human-readable Windows hotkey specification such as `"Alt+D"`,
+/// `"Ctrl+Alt+O"`, `"Alt+Space"`, or `"Ctrl+Shift+F5"` into `(modifiers, vk)`.
+pub fn parse_hotkey(spec: &str) -> Option<(u32, u32)> {
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_SHIFT: u32 = 0x0004;
+    const MOD_WIN: u32 = 0x0008;
+
+    let mut mods = 0u32;
+    let mut vk: Option<u32> = None;
+
+    for raw_part in spec.split('+') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match part.to_ascii_uppercase().as_str() {
+            "ALT" => mods |= MOD_ALT,
+            "CTRL" | "CONTROL" => mods |= MOD_CONTROL,
+            "SHIFT" => mods |= MOD_SHIFT,
+            "WIN" | "SUPER" => mods |= MOD_WIN,
+            "SPACE" => vk = Some(0x20),
+            "TAB" => vk = Some(0x09),
+            "ENTER" | "RETURN" => vk = Some(0x0D),
+            "ESC" | "ESCAPE" => vk = Some(0x1B),
+            "HOME" => vk = Some(0x24),
+            "END" => vk = Some(0x23),
+            "INSERT" | "INS" => vk = Some(0x2D),
+            "DELETE" | "DEL" => vk = Some(0x2E),
+            "BACKSPACE" | "BS" => vk = Some(0x08),
+            "UP" => vk = Some(0x26),
+            "DOWN" => vk = Some(0x28),
+            "LEFT" => vk = Some(0x25),
+            "RIGHT" => vk = Some(0x27),
+            other => {
+                if let Some(rest) = other.strip_prefix('F') {
+                    if let Ok(n) = rest.parse::<u32>() {
+                        if (1..=12).contains(&n) {
+                            vk = Some(0x70 + (n - 1));
+                            continue;
+                        }
+                    }
+                }
+                if other.len() == 1 {
+                    let b = other.as_bytes()[0];
+                    if b.is_ascii_alphanumeric() {
+                        vk = Some(b as u32);
+                    }
+                }
+            }
+        }
+    }
+
+    let key = vk?;
+    if mods == 0 {
+        return None;
+    }
+    Some((mods, key))
 }
 
 #[cfg(test)]
@@ -1155,5 +1389,68 @@ mod tests {
         } else {
             panic!("expected organizer source");
         }
+    }
+
+    #[test]
+    fn hotkey_parser_handles_standard_and_invalid_specs() {
+        assert_eq!(parse_hotkey("Alt+D"), Some((0x0001, b'D' as u32)));
+        assert_eq!(
+            parse_hotkey("Ctrl+Alt+O"),
+            Some((0x0002 | 0x0001, b'O' as u32))
+        );
+        assert_eq!(parse_hotkey("Alt+Space"), Some((0x0001, 0x20)));
+        assert_eq!(parse_hotkey("Ctrl+Shift+F5"), Some((0x0002 | 0x0004, 0x74)));
+        assert_eq!(parse_hotkey("D"), None); // requires at least one modifier
+        assert_eq!(parse_hotkey(""), None);
+    }
+
+    #[test]
+    fn text_box_and_rules_export_import_roundtrip() {
+        let temp = std::env::temp_dir().join(format!("rc_test_2226_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+
+        let mut cfg = AppConfig::default();
+        let mut tb = DeskBox::new_text_box("box-t1", "今日待办", 100, 100, 320, 280);
+        if let BoxSource::TextBox { ref mut items } = tb.tabs[0].source {
+            items.push(TextNoteItem {
+                id: "n1".to_string(),
+                text: "提交发版包".to_string(),
+                strikethrough: true,
+                remind_at: Some("2026-12-13 18:00".to_string()),
+                repeat: TextRepeat::Daily,
+                monthly_day: None,
+                created_at: 1,
+            });
+        }
+        cfg.boxes.push(tb);
+        cfg.record_item_open(Path::new("C:\\Desktop\\Report.pdf"));
+        cfg.record_item_open(Path::new("C:\\Desktop\\Report.pdf"));
+        assert_eq!(cfg.item_open_count("report.pdf"), 2);
+
+        let cfg_path = temp.join("cfg.json");
+        cfg.save_to_path(&cfg_path).unwrap();
+        let loaded = AppConfig::load_from_path(&cfg_path);
+        assert_eq!(loaded.item_open_count("Report.pdf"), 2);
+        assert!(matches!(
+            loaded.boxes[0].tabs[0].source,
+            BoxSource::TextBox { .. }
+        ));
+
+        let rules_path = temp.join("rules.json");
+        cfg.export_rules_to_file(&rules_path).unwrap();
+        let mut cfg2 = AppConfig::default();
+        cfg2.categories.clear();
+        let imported_path = temp.join("imported.json");
+        let count = cfg2
+            .import_rules_to_config(&rules_path, &imported_path)
+            .unwrap();
+        assert_eq!(count, 6);
+        assert_eq!(
+            fs::read_to_string(&imported_path).unwrap(),
+            serde_json::to_string_pretty(&cfg2).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&temp);
     }
 }

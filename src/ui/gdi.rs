@@ -18,14 +18,15 @@ use windows::Win32::Graphics::GdiPlus::{
     GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
     GdipDeleteStringFormat, GdipDisposeImage, GdipDrawImageRectI, GdipDrawPath, GdipDrawString,
     GdipFillPath, GdipFillRectangle, GdipMeasureString, GdipResetClip, GdipSetClipRect,
-    GdipSetPixelOffsetMode, GdipSetSmoothingMode, GdipSetStringFormatAlign,
-    GdipSetStringFormatFlags, GdipSetStringFormatLineAlign, GdipSetStringFormatTrimming,
-    GdipSetTextRenderingHint, GdipStartPathFigure, GdiplusShutdown, GdiplusStartup,
-    GdiplusStartupInput, GpBitmap, GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage, GpPath,
-    GpPen, GpSolidFill, GpStringFormat, ImageLockModeRead, PixelOffsetModeHighQuality, RectF,
-    SmoothingModeHighQuality, Status, StringAlignmentCenter, StringAlignmentNear,
-    StringTrimmingEllipsisCharacter, StringTrimmingNone, TextRenderingHintAntiAliasGridFit,
-    UnitPixel,
+    GdipSetInterpolationMode, GdipSetPixelOffsetMode, GdipSetSmoothingMode,
+    GdipSetStringFormatAlign, GdipSetStringFormatFlags, GdipSetStringFormatLineAlign,
+    GdipSetStringFormatTrimming, GdipSetTextRenderingHint, GdipStartPathFigure,
+    GdipStringFormatGetGenericTypographic, GdiplusShutdown, GdiplusStartup, GdiplusStartupInput,
+    GpBitmap, GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage, GpPath, GpPen, GpSolidFill,
+    GpStringFormat, ImageLockModeRead, InterpolationModeHighQualityBicubic,
+    PixelOffsetModeHighQuality, RectF, SmoothingModeHighQuality, Status, StringAlignmentCenter,
+    StringAlignmentNear, StringTrimmingEllipsisCharacter, StringTrimmingNone,
+    TextRenderingHintAntiAlias, UnitPixel,
 };
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
@@ -93,6 +94,7 @@ pub enum AlignV {
 
 /// Offscreen 32bpp premultiplied ARGB surface backed by a GDI DIBSection and GDI+ `GpGraphics`.
 pub struct LayeredCanvas {
+    text_renderer: Option<super::directwrite::TextRenderer>,
     pub width: i32,
     pub height: i32,
     hdc: HDC,
@@ -149,7 +151,8 @@ impl LayeredCanvas {
             }
             let _ = GdipSetSmoothingMode(graphics, SmoothingModeHighQuality);
             let _ = GdipSetPixelOffsetMode(graphics, PixelOffsetModeHighQuality);
-            let _ = GdipSetTextRenderingHint(graphics, TextRenderingHintAntiAliasGridFit);
+            let _ = GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
+            let _ = GdipSetTextRenderingHint(graphics, TextRenderingHintAntiAlias);
 
             Some(Self {
                 width: w,
@@ -160,6 +163,7 @@ impl LayeredCanvas {
                 graphics,
                 bits: bits.cast(),
                 clip_rect: None,
+                text_renderer: super::directwrite::TextRenderer::new().ok(),
                 font_cache: HashMap::new(),
                 fmt_cache: HashMap::new(),
                 brush_cache: HashMap::new(),
@@ -323,6 +327,36 @@ impl LayeredCanvas {
         if text.is_empty() || w <= 1.0 || h <= 1.0 {
             return;
         }
+        if let Some(bmp) = self.text_renderer.as_ref().and_then(|dw| {
+            dw.render(
+                text,
+                font_name,
+                font_size,
+                w,
+                h,
+                argb,
+                align_h,
+                align_v,
+                shadow,
+                single_line_ellipsis,
+            )
+        }) {
+            #[cfg(not(test))]
+            {
+                static FIRST_LABEL: std::sync::Once = std::sync::Once::new();
+                FIRST_LABEL.call_once(|| {
+                    crate::log_info!("Desktop text rendered with DirectWrite (grayscale)");
+                });
+            }
+            self.draw_icon_bitmap(
+                &bmp,
+                x.round() as i32,
+                y.round() as i32,
+                bmp.width as i32,
+                bmp.height as i32,
+            );
+            return;
+        }
         // SAFETY: Cached font, format, and brushes live for `LayeredCanvas` lifetime.
         unsafe {
             let font = self.get_or_create_font(font_name, font_size);
@@ -334,7 +368,7 @@ impl LayeredCanvas {
                 return;
             }
             let sh_brush = if shadow {
-                let b = self.get_or_create_brush(0xCC00_0000);
+                let b = self.get_or_create_brush(0x8000_0000);
                 if b.is_null() {
                     None
                 } else {
@@ -345,12 +379,17 @@ impl LayeredCanvas {
             };
             let brush = self.get_or_create_brush(argb);
             if !brush.is_null() {
+                // Keep the image sampler's half-pixel shift out of the text pass.
+                let _ = GdipSetPixelOffsetMode(
+                    self.graphics,
+                    windows::Win32::Graphics::GdiPlus::PixelOffsetModeNone,
+                );
                 gdiplus_draw_text_with_brushes(
                     self.graphics,
                     text,
                     RectF {
-                        X: x,
-                        Y: y,
+                        X: x.round(),
+                        Y: y.round(),
                         Width: w,
                         Height: h,
                     },
@@ -359,6 +398,7 @@ impl LayeredCanvas {
                     brush,
                     sh_brush,
                 );
+                let _ = GdipSetPixelOffsetMode(self.graphics, PixelOffsetModeHighQuality);
             }
         }
     }
@@ -374,6 +414,13 @@ impl LayeredCanvas {
     ) -> f32 {
         if text.is_empty() {
             return 0.0;
+        }
+        if let Some(metrics) = self
+            .text_renderer
+            .as_ref()
+            .and_then(|dw| dw.measure(text, font_name, font_size, Some(max_w)).ok())
+        {
+            return metrics.height;
         }
         let gdi_plus_h = unsafe {
             let font = self.get_or_create_font(font_name, font_size);
@@ -392,6 +439,13 @@ impl LayeredCanvas {
     pub fn measure_text_width(&self, text: &str, font_name: &str, font_size: f32) -> f32 {
         if text.is_empty() {
             return 0.0;
+        }
+        if let Some(metrics) = self
+            .text_renderer
+            .as_ref()
+            .and_then(|dw| dw.measure(text, font_name, font_size, None).ok())
+        {
+            return metrics.widthIncludingTrailingWhitespace;
         }
         let wtext: Vec<u16> = text.encode_utf16().collect();
         let wfont = HSTRING::from(font_name);
@@ -418,8 +472,8 @@ impl LayeredCanvas {
             ) == Status(0)
                 && !font.is_null()
             {
-                let mut fmt: *mut GpStringFormat = std::ptr::null_mut();
-                if GdipCreateStringFormat(0, 0, &mut fmt) == Status(0) && !fmt.is_null() {
+                let fmt = gdiplus_create_format(AlignH::Near, AlignV::Near, true);
+                if !fmt.is_null() {
                     let layout = RectF {
                         X: 0.0,
                         Y: 0.0,
@@ -581,6 +635,27 @@ impl LayeredCanvas {
         );
     }
 
+    pub fn draw_line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, argb: u32) {
+        if self.graphics.is_null() {
+            return;
+        }
+        // SAFETY: Valid GDI+ graphics handle; pen is created and deleted in scope.
+        unsafe {
+            let mut pen: *mut GpPen = std::ptr::null_mut();
+            if GdipCreatePen1(argb, width, UnitPixel, &mut pen) == Status(0) && !pen.is_null() {
+                let _ = windows::Win32::Graphics::GdiPlus::GdipDrawLine(
+                    self.graphics,
+                    pen,
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                );
+                let _ = GdipDeletePen(pen);
+            }
+        }
+    }
+
     /// Ensures the raw pixel buffer does not exceed premultiplied bounds before `UpdateLayeredWindow`.
     pub fn commit_to_window(&self, hwnd: HWND, x: i32, y: i32, master_alpha: u8) {
         if hwnd.0.is_null() || self.bits.is_null() {
@@ -612,6 +687,103 @@ impl LayeredCanvas {
                 ULW_ALPHA,
             );
         }
+    }
+}
+
+#[test]
+fn list_and_header_alignment_survives_grid_labels() {
+    let _com = super::directwrite::TestApartment::init();
+    let _guard = GdiPlusGuard::init().unwrap();
+    let mut canvas = LayeredCanvas::new(520, 34).unwrap();
+    assert!(canvas.text_renderer.is_some());
+    // A grid caption (center/top) must not alter the cached list or tab format.
+    unsafe {
+        let list = canvas.get_or_create_fmt(AlignH::Near, AlignV::Center, true);
+        let tab = canvas.get_or_create_fmt(AlignH::Center, AlignV::Center, true);
+        let grid = canvas.get_or_create_fmt(AlignH::Center, AlignV::Near, false);
+        assert!(list != tab && tab != grid && grid != list);
+    }
+    for (text, size, align, left) in [
+        ("645012.zip", 12., AlignH::Near, 38),
+        ("TGame_视频录制", 13., AlignH::Near, 38),
+        ("工程", 14., AlignH::Near, 12),
+        ("压缩", 13., AlignH::Center, 0),
+    ] {
+        canvas.clear();
+        canvas.draw_text(
+            text,
+            left as f32,
+            0.,
+            (520 - left) as f32,
+            34.,
+            "Microsoft YaHei UI",
+            size,
+            0xffffffff,
+            align,
+            AlignV::Center,
+            true,
+            true,
+        );
+        // SAFETY: the DIB belongs to canvas throughout this read.
+        let buf = unsafe { std::slice::from_raw_parts(canvas.bits, 520 * 34 * 4) };
+        let (mut x, mut top, mut bottom) = (520, 34, 0);
+        for (i, pixel) in buf.as_chunks::<4>().0.iter().enumerate() {
+            if pixel[0] > 64 {
+                x = x.min(i % 520);
+                top = top.min(i / 520);
+                bottom = bottom.max(i / 520);
+            }
+        }
+        assert!(
+            (29..=37).contains(&(top + bottom)),
+            "{text} y={top}..{bottom}"
+        );
+        match align {
+            AlignH::Near => assert!((left..=left + 4).contains(&x), "{text} x={x}"),
+            AlignH::Center => assert!((242..=252).contains(&x), "{text} x={x}"),
+        }
+    }
+}
+
+#[test]
+fn chinese_icon_label_wraps_inside_its_cell() {
+    let _com = super::directwrite::TestApartment::init();
+    let _gdi = GdiPlusGuard::init().unwrap();
+    let mut canvas = LayeredCanvas::new(128, 64).unwrap();
+    let font = "Microsoft YaHei UI";
+    let label = "桌面整理项目测试";
+    for size in [12.0, 13.0] {
+        canvas.clear();
+        let one = canvas.measure_text_height("桌面", 80.0, font, size);
+        let two = canvas.measure_text_height(label, 80.0, font, size);
+        assert!(one > 0.0 && two > one && two <= 40.0, "{one} {two}");
+        canvas.draw_text(
+            label,
+            20.0,
+            4.0,
+            80.0,
+            40.0,
+            font,
+            size,
+            0xffff_ffff,
+            AlignH::Center,
+            AlignV::Near,
+            true,
+            false,
+        );
+        // SAFETY: the canvas owns a 128 x 64 BGRA DIB for this entire read.
+        let pixels = unsafe { std::slice::from_raw_parts(canvas.bits, 128 * 64 * 4) };
+        let mut lines = [false; 2];
+        for (idx, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            if pixel[3] != 0 {
+                let (x, y) = (idx % 128, idx / 128);
+                assert!((20..101).contains(&x) && (4..45).contains(&y));
+                if pixel[0] > 64 {
+                    lines[usize::from(y >= 4 + one.ceil() as usize)] = true;
+                }
+            }
+        }
+        assert_eq!(lines, [true, true]);
     }
 }
 
@@ -747,7 +919,16 @@ pub(crate) unsafe fn gdiplus_create_format(
 ) -> *mut GpStringFormat {
     unsafe {
         let mut fmt: *mut GpStringFormat = std::ptr::null_mut();
-        if GdipCreateStringFormat(0, 0, &mut fmt) == Status(0) && !fmt.is_null() {
+        // GDI+ returns a shared typographic template. Only mutate and delete our clone.
+        let mut template = std::ptr::null_mut();
+        if GdipStringFormatGetGenericTypographic(&mut template) == Status(0) && !template.is_null()
+        {
+            let _ = windows::Win32::Graphics::GdiPlus::GdipCloneStringFormat(template, &mut fmt);
+        }
+        if fmt.is_null() {
+            let _ = GdipCreateStringFormat(0, 0, &mut fmt);
+        }
+        if !fmt.is_null() {
             let ha = match align_h {
                 AlignH::Near => StringAlignmentNear,
                 AlignH::Center => StringAlignmentCenter,
@@ -760,7 +941,8 @@ pub(crate) unsafe fn gdiplus_create_format(
             let _ = GdipSetStringFormatLineAlign(fmt, va);
             let dt_flags = if single_line_ellipsis { 0x8020 } else { 0x8000 };
             let (flags, trimming) = map_draw_text_flags(dt_flags, true);
-            let _ = GdipSetStringFormatFlags(fmt, flags as i32);
+            // Keep typographic spacing without allowing long labels to bleed into adjacent cells.
+            let _ = GdipSetStringFormatFlags(fmt, flags as i32 | 0x4);
             let trim_mode = if trimming == 3 {
                 StringTrimmingEllipsisCharacter
             } else {
@@ -989,5 +1171,73 @@ pub fn fit_expanded_item_rect(
         top,
         right: orig.right,
         bottom,
+    }
+}
+
+/// Applies or disables Windows 10/11 blur/acrylic backdrop via `SetWindowCompositionAttribute`.
+pub fn apply_window_blur(hwnd: HWND, enabled: bool, degree: u8) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+    #[repr(C)]
+    struct WindowCompositionAttribData {
+        attrib: u32,
+        pv_data: *mut c_void,
+        cb_data: usize,
+    }
+    type SetWcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+
+    const WCA_ACCENT_POLICY: u32 = 19;
+    const ACCENT_DISABLED: u32 = 0;
+    const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
+    const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+
+    // SAFETY: Dynamically resolves `SetWindowCompositionAttribute` from `user32.dll`.
+    unsafe {
+        let Ok(hmod) = windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::w!(
+            "user32.dll"
+        )) else {
+            return;
+        };
+        let Some(proc) = windows::Win32::System::LibraryLoader::GetProcAddress(
+            hmod,
+            windows::core::s!("SetWindowCompositionAttribute"),
+        ) else {
+            return;
+        };
+        let set_wca: SetWcaFn = std::mem::transmute(proc);
+        let alpha = ((degree.clamp(10, 95) as u32 * 255) / 100) << 24;
+        let mut policy = if enabled {
+            AccentPolicy {
+                accent_state: if degree >= 45 {
+                    ACCENT_ENABLE_ACRYLICBLURBEHIND
+                } else {
+                    ACCENT_ENABLE_BLURBEHIND
+                },
+                accent_flags: 2,
+                gradient_color: alpha | 0x0014_161C,
+                animation_id: 0,
+            }
+        } else {
+            AccentPolicy {
+                accent_state: ACCENT_DISABLED,
+                accent_flags: 0,
+                gradient_color: 0,
+                animation_id: 0,
+            }
+        };
+        let mut data = WindowCompositionAttribData {
+            attrib: WCA_ACCENT_POLICY,
+            pv_data: (&mut policy as *mut AccentPolicy).cast(),
+            cb_data: std::mem::size_of::<AccentPolicy>(),
+        };
+        let _ = set_wca(hwnd, &mut data);
     }
 }

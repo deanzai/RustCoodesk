@@ -76,7 +76,7 @@ impl Default for InstallOptions {
             start_menu_shortcut: true,
             desktop_shortcut: false,
             auto_start: true,
-            migrate_coodesker: has_coodesker_cache(),
+            migrate_coodesker: should_migrate_by_default(),
             launch_after: true,
             register_system: true,
         }
@@ -91,6 +91,16 @@ fn default_install_dir() -> PathBuf {
     } else {
         PathBuf::from("C:\\RustCoodesk")
     }
+}
+
+fn should_migrate_by_default() -> bool {
+    has_coodesker_cache()
+        && std::env::var_os("APPDATA").is_some_and(|dir| {
+            !PathBuf::from(dir)
+                .join(APP_NAME)
+                .join("config.json")
+                .exists()
+        })
 }
 
 fn has_coodesker_cache() -> bool {
@@ -686,9 +696,9 @@ unsafe extern "system" fn wnd_proc(
                     24,
                     ID_CB_MIGRATE,
                 );
-                if has_coodesker_cache() {
+                if should_migrate_by_default() {
                     SendMessageW(cb_mig, BM_SETCHECK, WPARAM(BST_CHECKED_VAL), LPARAM(0));
-                } else {
+                } else if !has_coodesker_cache() {
                     let _ = EnableWindow(cb_mig, BOOL(0));
                 }
 

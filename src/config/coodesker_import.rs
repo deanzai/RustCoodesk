@@ -351,6 +351,8 @@ struct LegacyCategory {
     #[serde(default)]
     icon_size_cx: i32,
     #[serde(default)]
+    icon_size_cy: i32,
+    #[serde(default)]
     color: u32,
     #[serde(rename = "boxAlpha", default)]
     box_alpha: u32,
@@ -468,7 +470,11 @@ fn convert_fence_node(
         } else {
             ViewMode::Icon
         },
-        icon_size: map_icon_size(primary_cat.icon_size_cx),
+        icon_size: map_icon_size(if primary_cat.icon_size_cx > 0 {
+            primary_cat.icon_size_cx
+        } else {
+            primary_cat.icon_size_cy
+        }),
         sort_kind: map_sort_kind(primary_cat.sort_type),
         sort_asc: primary_cat.sort_upper,
         group_by_time: false,
@@ -537,10 +543,8 @@ fn extract_item_name(app: &LegacyAppItem) -> String {
 }
 
 fn map_icon_size(cx: i32) -> IconSize {
-    if cx >= 64 {
-        IconSize::Large
-    } else if cx > 0 && cx <= 36 {
-        IconSize::Small
+    if cx > 0 {
+        IconSize::from_pixels(cx)
     } else {
         IconSize::Medium
     }
@@ -551,6 +555,7 @@ fn map_sort_kind(sort_type: u32) -> SortKind {
         1 => SortKind::Size,
         2 => SortKind::ItemType,
         3 => SortKind::ModifiedTime,
+        4 => SortKind::OpenCount,
         _ => SortKind::Name,
     }
 }
@@ -725,6 +730,7 @@ pub fn export_coodesker_backup_file(
                 sort_type: 0,
                 sort_upper: true,
                 icon_size_cx: 48,
+                icon_size_cy: 48,
                 color: u32::MAX,
                 box_alpha: u32::MAX,
                 corner: u32::MAX,
@@ -769,6 +775,7 @@ fn build_legacy_category_from_tab(id: u64, b: &DeskBox, tab: &BoxTab) -> LegacyC
                 .collect(),
         ),
         BoxSource::Recent => (String::new(), "__catg_recent_".to_string(), Vec::new()),
+        BoxSource::TextBox { .. } => (String::new(), "__catg_textbox_".to_string(), Vec::new()),
     };
 
     let (color, box_alpha, corner, show_caption, only_icon, lnk_arrow, bk_image) =
@@ -812,10 +819,12 @@ fn build_legacy_category_from_tab(id: u64, b: &DeskBox, tab: &BoxTab) -> LegacyC
             SortKind::Size => 1,
             SortKind::ItemType => 2,
             SortKind::ModifiedTime => 3,
+            SortKind::OpenCount => 4,
             SortKind::Name => 0,
         },
         sort_upper: b.sort_asc,
         icon_size_cx: b.icon_size.pixel_size(),
+        icon_size_cy: b.icon_size.pixel_size(),
         color,
         box_alpha,
         corner,
@@ -830,6 +839,19 @@ fn build_legacy_category_from_tab(id: u64, b: &DeskBox, tab: &BoxTab) -> LegacyC
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_sizes_keep_pixel_dimensions_and_round_trip() {
+        for px in [16, 24, 32, 36, 48, 64, 122, 256] {
+            let size = map_icon_size(px);
+            let json = serde_json::to_string(&size).unwrap();
+            let decoded: IconSize = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded.pixel_size(), px);
+            assert!(decoded.cell_size().0 > px);
+        }
+        assert_eq!(map_icon_size(0).pixel_size(), 48);
+        assert_eq!(map_icon_size(i32::MAX).pixel_size(), 256);
+    }
 
     #[test]
     fn blowfish_decrypt_and_parse_sample_coodesker_layout() {
