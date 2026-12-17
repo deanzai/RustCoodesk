@@ -582,6 +582,8 @@ impl Default for QuickBoxConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdvancedConfig {
+    #[serde(default = "default_true_flag")]
+    pub hardware_acceleration: bool,
     pub peek_hotkey: String,
     pub organize_hotkey: String,
     pub box_blur: bool,
@@ -602,6 +604,7 @@ fn default_true_flag() -> bool {
 impl Default for AdvancedConfig {
     fn default() -> Self {
         Self {
+            hardware_acceleration: true,
             peek_hotkey: "Alt+D".to_string(),
             organize_hotkey: "Ctrl+Alt+O".to_string(),
             box_blur: false,

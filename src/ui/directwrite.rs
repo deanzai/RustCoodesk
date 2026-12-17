@@ -83,7 +83,7 @@ fn transparent_label_uses_cached_grayscale_pixels() {
 }
 
 #[derive(Hash, Eq, PartialEq)]
-struct Label {
+pub(super) struct Label {
     text: String,
     family: String,
     size: u32,
@@ -94,6 +94,35 @@ struct Label {
     center_y: bool,
     single: bool,
     shadow: bool,
+}
+
+impl Label {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        text: &str,
+        family: &str,
+        size: f32,
+        w: f32,
+        h: f32,
+        color: u32,
+        horizontal: AlignH,
+        vertical: AlignV,
+        shadow: bool,
+        single: bool,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            family: family.into(),
+            size: size.to_bits(),
+            width: w.round() as u32,
+            height: h.round() as u32,
+            color,
+            center_x: horizontal == AlignH::Center,
+            center_y: vertical == AlignV::Center,
+            shadow,
+            single,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -195,18 +224,9 @@ impl TextRenderer {
         shadow: bool,
         single: bool,
     ) -> Option<Rc<IconBitmap>> {
-        let key = Label {
-            text: text.into(),
-            family: family.into(),
-            size: size.to_bits(),
-            width: w.round() as u32,
-            height: h.round() as u32,
-            color,
-            center_x: horizontal == AlignH::Center,
-            center_y: vertical == AlignV::Center,
-            shadow,
-            single,
-        };
+        let key = Label::new(
+            text, family, size, w, h, color, horizontal, vertical, shadow, single,
+        );
         if let Some(image) = self.cache.borrow().images.get(&key) {
             return Some(Rc::clone(image));
         }
@@ -228,7 +248,7 @@ impl TextRenderer {
         Some(image)
     }
 
-    fn rasterize(&self, key: &Label, bytes: usize) -> Result<IconBitmap> {
+    pub(super) fn prepare_layout(&self, key: &Label) -> Result<IDWriteTextLayout> {
         let (width, height) = (key.width, key.height);
         let layout = self.layout(
             &key.text,
@@ -238,8 +258,6 @@ impl TextRenderer {
             height as f32,
             key.single,
         )?;
-        // SAFETY: all COM resources are scoped to this thread. EndDraw completes
-        // before we read the WIC bitmap into a checked width * height * 4 buffer.
         unsafe {
             if key.center_x {
                 layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
@@ -255,6 +273,15 @@ impl TextRenderer {
                 },
                 &ellipsis,
             )?;
+        }
+        Ok(layout)
+    }
+
+    fn rasterize(&self, key: &Label, bytes: usize) -> Result<IconBitmap> {
+        let (width, height) = (key.width, key.height);
+        let layout = self.prepare_layout(key)?;
+        // SAFETY: EndDraw completes before reading the premultiplied WIC bitmap.
+        unsafe {
             let bitmap = self.imaging.CreateBitmap(
                 width,
                 height,

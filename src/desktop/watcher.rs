@@ -28,6 +28,7 @@ pub const WM_APP_DOUBLE_CLICK_DESKTOP: u32 = WM_APP + 102;
 pub const WM_APP_DOUBLE_ALT: u32 = WM_APP + 103;
 pub const WM_APP_FOREGROUND_CHANGED: u32 = WM_APP + 104;
 pub const WM_APP_REBUILD_BOXES: u32 = WM_APP + 105;
+pub const WM_APP_DESKTOP_MOUSE: u32 = WM_APP + 106;
 
 struct SendHandle(usize);
 

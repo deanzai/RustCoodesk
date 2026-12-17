@@ -33,6 +33,28 @@ struct PromptState {
 
 /// Shows a clean, dependency-free modal text input dialog and returns `Some(new_text)` on OK.
 pub fn prompt_text(owner: HWND, title: &str, label: &str, initial: &str) -> Option<String> {
+    prompt_with_selection(owner, title, label, initial, -1)
+}
+
+pub fn prompt_rename(owner: HWND, name: &str, is_dir: bool) -> Option<String> {
+    let end = if is_dir {
+        -1
+    } else {
+        std::path::Path::new(name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map_or(-1, |s| s.encode_utf16().count() as isize)
+    };
+    prompt_with_selection(owner, "重命名", "请输入新名称", name, end)
+}
+
+fn prompt_with_selection(
+    owner: HWND,
+    title: &str,
+    label: &str,
+    initial: &str,
+    selection_end: isize,
+) -> Option<String> {
     let class_name = w!("RustCoodeskPromptWnd");
     // SAFETY: Standard Win32 modal dialog window lifecycle.
     unsafe {
@@ -209,7 +231,7 @@ pub fn prompt_text(owner: HWND, title: &str, label: &str, initial: &str) -> Opti
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(edit);
-        let _ = SendMessageW(edit, EM_SETSEL_MSG, WPARAM(0), LPARAM(-1isize));
+        let _ = SendMessageW(edit, EM_SETSEL_MSG, WPARAM(0), LPARAM(selection_end));
 
         let mut msg = MSG::default();
         while !(*state_ptr).borrow().done && GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool()

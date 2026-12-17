@@ -605,7 +605,10 @@ pub fn loose_layers(
         };
         let y = entries.iter().map(|(_, [_, y])| *y).min()?;
         let right = entries.iter().map(|(_, [x, _])| x + spec.cell_w).max()?;
-        let bottom = entries.iter().map(|(_, [_, y])| y + spec.cell_h).max()?;
+        let max_bottom = entries.iter().map(|(_, [_, y])| y + spec.cell_h).max()?;
+        let bottom = (max_bottom + 240)
+            .min(areas[index].bottom)
+            .max(max_bottom);
         let mut window = crate::config::DeskBox::new_organizer(
             format!("{LOOSE}{index}"),
             "未分组",

@@ -1,10 +1,10 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::desktop::logical::{is_loose_layer, resolve_desktop_drop_placements, DesktopViewSpec};
+use crate::desktop::logical::{is_loose_layer, DesktopViewSpec};
 use chrono::Local;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -12,22 +12,22 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuItem, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, GetCursorPos, GetWindowLongPtrW, GetWindowRect, InsertMenuW, IsWindow,
-    IsWindowVisible, LoadCursorW, RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TrackPopupMenu, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT,
-    HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
-    MA_NOACTIVATE, MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WINDOWPOS, WM_CAPTURECHANGED, WM_CREATE,
-    WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    IsWindowVisible, LoadCursorW, RegisterClassExW, SetCursor, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, CS_DBLCLKS, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_BOTTOM, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, MA_ACTIVATE, MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WINDOWPOS,
+    WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_ACCEPTFILES,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_MOUSEHOVER: u32 = 0x02A1;
@@ -115,8 +115,8 @@ enum DragOp {
     },
     DragItems {
         start_cursor: POINT,
-        cur_cursor: POINT,
         item_names: Vec<String>,
+        clicked_path: PathBuf,
         is_organizer: bool,
         moved: bool,
     },
@@ -167,8 +167,10 @@ struct BoxViewState {
     hover_expanded_temp: bool,
     tracking_leave: bool,
     canvas: Option<LayeredCanvas>,
+    hardware_acceleration: bool,
     presented: bool,
     drag_op: Option<DragOp>,
+    preview: Option<DragPreview>,
     last_drag_render_ms: u64,
     dispatcher: ActionDispatcher,
 }
@@ -243,8 +245,10 @@ impl BoxWindow {
             hover_expanded_temp: false,
             tracking_leave: false,
             canvas: None,
+            hardware_acceleration: cfg.advanced.hardware_acceleration,
             presented: false,
             drag_op: None,
+            preview: None,
             last_drag_render_ms: 0,
             dispatcher,
         }));
@@ -256,7 +260,7 @@ impl BoxWindow {
         // SAFETY: `raw_ptr` is stored in GWLP_USERDATA during WM_CREATE and reclaimed in WM_DESTROY.
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_ACCEPTFILES,
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_ACCEPTFILES,
                 w!("RustCoodeskBoxWnd"),
                 PCWSTR(wtitle.as_ptr()),
                 WS_POPUP,
@@ -349,6 +353,7 @@ impl BoxWindow {
                 .clone()
                 .unwrap_or_else(|| cfg.theme.clone());
             st.auto_expand_on_hover = cfg.general.auto_expand_on_hover;
+            st.hardware_acceleration = cfg.advanced.hardware_acceleration;
             st.auto_switch_tab_on_hover = cfg.general.auto_switch_tab_on_hover;
             st.show_text_box_entry = cfg.advanced.show_text_box_entry;
             st.peek_topmost = peek_topmost;
@@ -398,6 +403,185 @@ impl BoxWindow {
     pub fn render(&self) {
         render_state(self.hwnd, &self.state);
     }
+
+    pub fn clear_selection(&self) {
+        let changed = {
+            let mut st = self.state.borrow_mut();
+            let had = !st.selected_paths.is_empty();
+            st.selected_paths.clear();
+            st.selection_anchor = None;
+            had
+        };
+        if changed {
+            render_state(self.hwnd, &self.state);
+        }
+    }
+
+    pub fn selected_paths_snapshot(&self) -> HashSet<PathBuf> {
+        self.state.borrow().selected_paths.clone()
+    }
+
+    pub fn apply_screen_marquee(
+        &self,
+        screen_rect: RECT,
+        ctrl: bool,
+        shift: bool,
+        base: &HashSet<PathBuf>,
+    ) -> usize {
+        let (changed, count) = {
+            let mut st = self.state.borrow_mut();
+            let sel_l = screen_rect.left - st.data.x;
+            let sel_r = screen_rect.right - st.data.x;
+            let sel_t = screen_rect.top - st.data.y + st.scroll_y;
+            let sel_b = screen_rect.bottom - st.data.y + st.scroll_y;
+            let mut next = if ctrl || shift {
+                base.clone()
+            } else {
+                HashSet::new()
+            };
+            let mut anchor = None;
+            for (idx, row) in st.layout_items.iter().enumerate() {
+                if row.item.name == ".." {
+                    continue;
+                }
+                let rc = &row.rect;
+                if rc.left < sel_r && rc.right > sel_l && rc.top < sel_b && rc.bottom > sel_t {
+                    if anchor.is_none() {
+                        anchor = Some(idx);
+                    }
+                    if ctrl && base.contains(&row.item.path) {
+                        next.remove(&row.item.path);
+                    } else {
+                        next.insert(row.item.path.clone());
+                    }
+                }
+            }
+            let changed = next != st.selected_paths;
+            let count = next.len();
+            if changed {
+                st.selected_paths = next;
+                if anchor.is_some() {
+                    st.selection_anchor = anchor;
+                } else if count == 0 {
+                    st.selection_anchor = None;
+                }
+            }
+            (changed, count)
+        };
+        if changed {
+            render_state(self.hwnd, &self.state);
+        }
+        count
+    }
+
+    pub fn focus_for_keyboard(&self) {
+        if unsafe { IsWindow(self.hwnd).as_bool() } {
+            unsafe {
+                let _ = SetForegroundWindow(self.hwnd);
+                let _ = SetFocus(self.hwnd);
+            }
+        }
+    }
+}
+
+/// Lightweight transparent overlay window for desktop-wide marquee selection.
+pub struct MarqueeOverlayWindow {
+    hwnd: HWND,
+    last_rect: Option<RECT>,
+    shown: bool,
+}
+
+impl MarqueeOverlayWindow {
+    pub fn new() -> Option<Self> {
+        unsafe {
+            let instance = GetModuleHandleW(None).ok()?;
+            let class = w!("RustCoodeskMarqueeWnd");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(drag_window_proc),
+                hInstance: instance.into(),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_TOPMOST,
+                class,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                instance,
+                None,
+            )
+            .ok()?;
+            Some(Self {
+                hwnd,
+                last_rect: None,
+                shown: false,
+            })
+        }
+    }
+
+    pub fn update_rect(&mut self, rc: RECT) {
+        let w = (rc.right - rc.left).max(2);
+        let h = (rc.bottom - rc.top).max(2);
+        let norm = RECT {
+            left: rc.left,
+            top: rc.top,
+            right: rc.left + w,
+            bottom: rc.top + h,
+        };
+        if self.last_rect == Some(norm) {
+            return;
+        }
+        self.last_rect = Some(norm);
+        if let Some(mut canvas) = LayeredCanvas::new(w, h) {
+            canvas.fill_rect(0.0, 0.0, w as f32, h as f32, 0x3800_78D7);
+            canvas.stroke_round_rect(
+                0.5,
+                0.5,
+                (w - 1).max(1) as f32,
+                (h - 1).max(1) as f32,
+                0.0,
+                1.0,
+                0xE600_78D7,
+            );
+            canvas.commit_to_window(self.hwnd, norm.left, norm.top, 255);
+            if !self.shown {
+                self.shown = true;
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND::default(),
+                        norm.left,
+                        norm.top,
+                        w,
+                        h,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Drop for MarqueeOverlayWindow {
+    fn drop(&mut self) {
+        if !self.hwnd.0.is_null() && unsafe { IsWindow(self.hwnd).as_bool() } {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
 }
 
 impl Drop for BoxWindow {
@@ -435,8 +619,6 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
             .unwrap_or(true);
         if need_new {
             st.canvas = LayeredCanvas::new(w_or_min(st.data.width), h);
-        } else if let Some(ref mut c) = st.canvas {
-            c.clear();
         }
         (st.data.x, st.data.y, w_or_min(st.data.width), h, collapsed)
     };
@@ -446,7 +628,16 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
     let Some(mut canvas) = st.canvas.take() else {
         return;
     };
+    canvas.begin_frame(st.hardware_acceleration);
+    paint_content(&st,&mut canvas,w,h,collapsed);
+    if !canvas.finish_frame() {
+        paint_content(&st,&mut canvas,w,h,collapsed);
+    }
+    st.presented = canvas.commit_to_window(hwnd, x, y, 255);
+    st.canvas = Some(canvas);
+}
 
+fn paint_content(st:&BoxViewState, canvas:&mut LayeredCanvas, w:i32,h:i32,collapsed:bool) {
     {
         let theme = &st.theme;
         let radius = if theme.round_corner {
@@ -935,7 +1126,11 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
                         ViewMode::List => 22,
                     }
                 };
-                let single_selected = st.selected_paths.len() == 1;
+                let dragging_items = matches!(
+                    st.drag_op,
+                    Some(DragOp::DragItems { moved: true, .. })
+                );
+                let single_selected = st.selected_paths.len() == 1 && !dragging_items;
                 let mut deferred_expanded: Option<(usize, RECT)> = None;
 
                 for (idx, row) in st.layout_items.iter().enumerate() {
@@ -947,6 +1142,8 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
                     }
                     let is_sel = st.selected_paths.contains(&row.item.path);
                     let is_hov = st.hovered_idx == Some(idx);
+                    let draw_sel = is_sel && !dragging_items;
+                    let draw_hov = is_hov && !dragging_items;
 
                     if single_selected
                         && is_sel
@@ -988,14 +1185,14 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
                         );
                     }
                     draw_box_row_item(
-                        &mut canvas,
+                        canvas,
                         row,
                         rc,
                         icon_px,
                         st.data.view_mode,
                         theme,
-                        is_sel,
-                        is_hov,
+                        draw_sel,
+                        draw_hov,
                         false,
                     );
                 }
@@ -1003,7 +1200,7 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
                 if let Some((idx, exp_rc)) = deferred_expanded {
                     let row = &st.layout_items[idx];
                     draw_box_row_item(
-                        &mut canvas,
+                        canvas,
                         row,
                         exp_rc,
                         icon_px,
@@ -1015,8 +1212,6 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
                     );
                 }
 
-                // Dragging items preview is rendered via the dedicated floating ghost window
-                // (`update_drag_ghost`) so it works across monitors and outside source bounds.
 
                 // Marquee selection overlay
                 if let Some(DragOp::SelectBox {
@@ -1067,8 +1262,6 @@ fn render_state(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
         }
     }
 
-    st.presented = canvas.commit_to_window(hwnd, x, y, 255);
-    st.canvas = Some(canvas);
 }
 
 #[inline]
@@ -1110,7 +1303,7 @@ fn draw_box_row_item(
             let ix = rc.left + ((rc.right - rc.left) - icon_px) / 2;
             let iy = rc.top + 6;
             if let Some(ref bmp) = row.icon {
-                canvas.draw_icon_bitmap(bmp, ix, iy, icon_px, icon_px);
+                canvas.draw_cached_icon(bmp, ix, iy, icon_px);
             } else {
                 canvas.fill_round_rect(
                     ix as f32,
@@ -1148,7 +1341,7 @@ fn draw_box_row_item(
             let ix = rc.left + 6;
             let iy = rc.top + ((rc.bottom - rc.top) - icon_px) / 2;
             if let Some(ref bmp) = row.icon {
-                canvas.draw_icon_bitmap(bmp, ix, iy, icon_px, icon_px);
+                canvas.draw_cached_icon(bmp, ix, iy, icon_px);
             }
             if theme.show_lnk_arrow && row.item.is_shortcut {
                 canvas.draw_shortcut_badge(ix as f32, (iy + icon_px - 10) as f32, 10.0);
@@ -1500,106 +1693,157 @@ fn selected_items_in_order(st: &BoxViewState) -> Vec<DesktopItem> {
         .collect()
 }
 
-thread_local! {
-    static DRAG_GHOST_HWND: Cell<usize> = const { Cell::new(0) };
-    static DRAG_GHOST_SIZE: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
-}
-
-unsafe extern "system" fn ghost_wndproc(
+// Each drag owns a lightweight transparent floating icon window moved at pointer speed
+// with SWP_NOZORDER so dragging stays smooth and matches native Windows desktop feel.
+struct DragWindow {
     hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    shown: bool,
+    last_pos: Option<(i32, i32)>,
 }
 
-fn ensure_drag_ghost_hwnd() -> HWND {
-    let existing = DRAG_GHOST_HWND.with(Cell::get);
-    if existing != 0 {
-        let hwnd = HWND(existing as *mut _);
-        if unsafe { IsWindow(hwnd).as_bool() } {
-            return hwnd;
-        }
-    }
-    unsafe {
-        let hinst = GetModuleHandleW(None).unwrap_or_default();
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(ghost_wndproc),
-            hInstance: hinst.into(),
-            lpszClassName: w!("RustCoodeskDragGhostWnd"),
-            ..Default::default()
-        };
-        let _ = RegisterClassExW(&wc);
-        let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-            w!("RustCoodeskDragGhostWnd"),
-            w!(""),
-            WS_POPUP,
-            0,
-            0,
-            88,
-            104,
-            None,
-            None,
-            hinst,
-            None,
-        )
-        .unwrap_or_default();
-        if !hwnd.0.is_null() {
-            DRAG_GHOST_HWND.with(|c| c.set(hwnd.0 as usize));
-            DRAG_GHOST_SIZE.with(|c| c.set((0, 0)));
-        }
-        hwnd
-    }
+unsafe extern "system" fn drag_window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
 
-fn update_drag_ghost(x: i32, y: i32, w: i32, h: i32) {
-    let hwnd = ensure_drag_ghost_hwnd();
-    if hwnd.0.is_null() {
-        return;
-    }
-    let w = w.max(32);
-    let h = h.max(32);
-    let prev = DRAG_GHOST_SIZE.with(Cell::get);
-    if prev != (w, h) {
-        if let Some(mut canvas) = LayeredCanvas::new(w, h) {
-            canvas.fill_round_rect(0.0, 0.0, w as f32, h as f32, 6.0, 0x3C3B_82F6);
-            canvas.stroke_round_rect(1.0, 1.0, (w - 2) as f32, (h - 2) as f32, 6.0, 1.5, 0xE693_C5FD);
-            canvas.commit_to_window(hwnd, x, y, 255);
-            DRAG_GHOST_SIZE.with(|c| c.set((w, h)));
-        }
-    }
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            x,
-            y,
-            w,
-            h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-    }
-}
-
-fn hide_drag_ghost() {
-    let raw = DRAG_GHOST_HWND.with(Cell::get);
-    if raw != 0 {
-        let hwnd = HWND(raw as *mut _);
+impl DragWindow {
+    fn new(canvas: &LayeredCanvas, alpha: u8) -> Option<Self> {
         unsafe {
-            if IsWindow(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_HIDE);
+            let instance = GetModuleHandleW(None).ok()?;
+            let class = w!("RustCoodeskDragGhostWnd");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(drag_window_proc),
+                hInstance: instance.into(),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_TOPMOST,
+                class,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                canvas.width,
+                canvas.height,
+                None,
+                None,
+                instance,
+                None,
+            )
+            .ok()?;
+            let window = Self {
+                hwnd,
+                shown: false,
+                last_pos: None,
+            };
+            canvas.commit_to_window(hwnd, 0, 0, alpha).then_some(window)
+        }
+    }
+
+    fn position(&mut self, x: i32, y: i32) {
+        if self.last_pos == Some((x, y)) {
+            return;
+        }
+        self.last_pos = Some((x, y));
+        let flags = if self.shown {
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER
+        } else {
+            self.shown = true;
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW
+        };
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, HWND::default(), x, y, 0, 0, flags);
+        }
+    }
+}
+
+impl Drop for DragWindow {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+struct DragPreview {
+    icon: Option<DragWindow>,
+    anchor: [i32; 2],
+}
+
+impl DragPreview {
+    fn new(st: &BoxViewState, start: POINT, names: &[String]) -> Option<Self> {
+        let first = st
+            .layout_items
+            .iter()
+            .find(|r| st.selected_paths.contains(&r.item.path))?;
+        let hit = st
+            .layout_items
+            .iter()
+            .find(|r| pt_in_rect(&r.rect, start.x - st.data.x, start.y - st.data.y + st.scroll_y))
+            .unwrap_or(first);
+        let size = match st.data.view_mode {
+            ViewMode::List => 22,
+            ViewMode::Icon if is_loose_layer(&st.box_id) => st.desktop_spec.icon_px,
+            ViewMode::Icon => grid_icon_px(&st.data),
+        }
+        .clamp(16, 128);
+        let left = if st.data.view_mode == ViewMode::List {
+            hit.rect.left + 6
+        } else {
+            (hit.rect.left + hit.rect.right - size) / 2
+        };
+        let top = hit.rect.top - st.scroll_y + 6;
+        let anchor = [
+            (start.x - st.data.x - left).clamp(0, size),
+            (start.y - st.data.y - top).clamp(0, size),
+        ];
+        let icon = LayeredCanvas::new(size + 12, size + 12).and_then(|mut c| {
+            if let Some(bmp) = &hit.icon {
+                c.draw_icon_bitmap(bmp, 0, 0, size, size);
+            } else {
+                c.fill_round_rect(0., 0., size as f32, size as f32, 6., 0xcc3987ed);
             }
+            if names.len() > 1 {
+                let x = (size - 16) as f32;
+                let y = (size - 10) as f32;
+                c.fill_round_rect(x, y, 28., 20., 8., 0xff156dcc);
+                c.draw_text(
+                    &names.len().to_string(),
+                    x,
+                    y,
+                    28.,
+                    20.,
+                    "Segoe UI",
+                    12.,
+                    0xffffffff,
+                    AlignH::Center,
+                    AlignV::Center,
+                    false,
+                    true,
+                );
+            }
+            DragWindow::new(&c, 195)
+        });
+        Some(Self { icon, anchor })
+    }
+
+    fn update(&mut self, cur: POINT) {
+        if let Some(window) = &mut self.icon {
+            window.position(cur.x - self.anchor[0], cur.y - self.anchor[1]);
         }
     }
 }
 
 fn finish_drag_op(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
-    hide_drag_ghost();
     let op = {
         let mut st = state_rc.borrow_mut();
+        st.preview=None;
         st.drag_op.take()
     };
     let Some(op) = op else {
@@ -1680,11 +1924,29 @@ fn finish_drag_op(hwnd: HWND, state_rc: &Rc<RefCell<BoxViewState>>) {
         DragOp::DragItems {
             start_cursor,
             item_names,
+            clicked_path,
             is_organizer,
             moved,
-            ..
         } => {
-            if !moved || item_names.is_empty() {
+            if !moved {
+                let narrowed = {
+                    let mut st = state_rc.borrow_mut();
+                    if st.selected_paths.len() > 1 && st.selected_paths.contains(&clicked_path) {
+                        st.selected_paths.clear();
+                        st.selected_paths.insert(clicked_path);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if narrowed {
+                    render_state(hwnd, state_rc);
+                }
+                return;
+            }
+            // Restore selection rectangle immediately on release (hidden during drag).
+            render_state(hwnd, state_rc);
+            if item_names.is_empty() {
                 return;
             }
             let mut cur = POINT::default();
@@ -1764,7 +2026,7 @@ unsafe fn handle_box_msg(
             let _ = SWP_NOACTIVATE;
             LRESULT(0)
         }
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_ACTIVATE as isize),
         WM_NCHITTEST => {
             const HTTRANSPARENT_VAL: isize = -1;
             let st = state_rc.borrow();
@@ -2020,131 +2282,28 @@ unsafe fn handle_box_msg(
                         let dx = cur.x - start_cursor.x;
                         let dy = cur.y - start_cursor.y;
                         let is_moved = moved || dx.abs() > 6 || dy.abs() > 6;
-                        let ghost_rect = {
-                            let mut st = state_rc.borrow_mut();
-                            let drag_names = if let Some(DragOp::DragItems {
-                                cur_cursor: ref mut cc,
-                                moved: ref mut m,
-                                ref item_names,
-                                ..
-                            }) = st.drag_op
-                            {
-                                *cc = cur;
-                                *m = is_moved;
-                                Some(item_names.clone())
-                            } else {
-                                None
-                            };
-                            if is_moved {
-                                let over_other = st.other_boxes.iter().any(|(_, _, orc)| {
-                                    cur.x >= orc.left
-                                        && cur.x < orc.right
-                                        && cur.y >= orc.top
-                                        && cur.y < orc.bottom
-                                });
-                                let inside_self = !is_loose_layer(&st.box_id)
-                                    && cur.x >= st.data.x
-                                    && cur.x < st.data.x + st.data.width
-                                    && cur.y >= st.data.y
-                                    && cur.y < st.data.y
-                                        + effective_height(&st.data, st.hover_expanded_temp);
-                                if matches!(st.data.active_tab_ref().map(|t| &t.source), Some(BoxSource::Organizer { .. }))
-                                    && !over_other && !inside_self && !st.desktop_spec.auto_arrange
-                                {
-                                    let drag_names = drag_names.unwrap_or_default();
-                                    let drag_keys: HashSet<String> = drag_names
-                                        .iter()
-                                        .map(|n| crate::desktop::logical::key(std::path::Path::new(n)))
-                                        .collect();
-                                    let drag_placements: Vec<(String, [i32; 2])> = st
-                                        .layout_items
-                                        .iter()
-                                        .filter(|row| {
-                                            let p = row.item.path.to_string_lossy();
-                                            drag_names.iter().any(|n| n == p.as_ref())
-                                        })
-                                        .map(|row| {
-                                            (
-                                                row.item.path.to_string_lossy().into_owned(),
-                                                [
-                                                    st.data.x + row.rect.left + dx,
-                                                    st.data.y + row.rect.top - st.scroll_y + dy,
-                                                ],
-                                            )
-                                        })
-                                        .collect();
-                                    if !drag_placements.is_empty() {
-                                        let areas = crate::desktop::host::all_work_areas();
-                                        let mut box_rects: Vec<crate::desktop::host::WorkArea> = st
-                                            .other_boxes
-                                            .iter()
-                                            .filter(|(oid, _, _)| !is_loose_layer(oid))
-                                            .map(|(_, _, orc)| crate::desktop::host::WorkArea {
-                                                left: orc.left,
-                                                top: orc.top,
-                                                right: orc.right,
-                                                bottom: orc.bottom,
-                                            })
-                                            .collect();
-                                        if !is_loose_layer(&st.box_id) {
-                                            box_rects.push(crate::desktop::host::WorkArea {
-                                                left: st.data.x,
-                                                top: st.data.y,
-                                                right: st.data.x + st.data.width,
-                                                bottom: st.data.y
-                                                    + effective_height(&st.data, st.hover_expanded_temp),
-                                            });
-                                        }
-                                        let mut existing: HashMap<String, [i32; 2]> = st
-                                            .all_desktop_positions
-                                            .iter()
-                                            .filter(|(k, _)| !drag_keys.contains(*k))
-                                            .map(|(k, v)| (k.clone(), *v))
-                                            .collect();
-                                        if is_loose_layer(&st.box_id) {
-                                            for r in &st.layout_items {
-                                                let k = crate::desktop::logical::key(&r.item.path);
-                                                if !drag_keys.contains(&k) {
-                                                    existing.entry(k).or_insert([
-                                                        st.data.x + r.rect.left,
-                                                        st.data.y + r.rect.top,
-                                                    ]);
-                                                }
-                                            }
-                                        }
-                                        let resolved = resolve_desktop_drop_placements(
-                                            &drag_placements,
-                                            &areas,
-                                            &box_rects,
-                                            &existing,
-                                            &st.desktop_spec,
-                                        );
-                                        resolved.first().map(|(_, [gx, gy])| {
-                                            (*gx, *gy, st.desktop_spec.cell_w, st.desktop_spec.cell_h)
-                                        })
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        };
                         if is_moved {
-                            if let Some((gx, gy, gw, gh)) = ghost_rect {
-                                update_drag_ghost(gx, gy, gw, gh);
-                            } else {
-                                hide_drag_ghost();
-                            }
-                            unsafe {
-                                if let Ok(hc) = LoadCursorW(
-                                    None,
-                                    windows::Win32::UI::WindowsAndMessaging::IDC_HAND,
-                                ) {
-                                    let _ = SetCursor(hc);
+                            let just_started = !moved;
+                            {
+                                let mut st = state_rc.borrow_mut();
+                                if let Some(DragOp::DragItems { item_names, .. }) = &st.drag_op {
+                                    if st.preview.is_none() {
+                                        st.preview = DragPreview::new(&st, start_cursor, item_names);
+                                    }
+                                    let BoxViewState {
+                                        preview, drag_op, ..
+                                    } = &mut *st;
+                                    if let Some(DragOp::DragItems { moved, .. }) = drag_op {
+                                        *moved = true;
+                                    }
+                                    if let Some(preview) = preview {
+                                        preview.update(cur);
+                                    }
                                 }
+                            }
+                            if just_started {
+                                // Hide selection box in source window while dragging.
+                                render_state(hwnd, state_rc);
                             }
                         }
                     }
@@ -2259,9 +2418,14 @@ unsafe fn handle_box_msg(
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED => {
-            if msg == WM_CAPTURECHANGED && matches!(state_rc.borrow().drag_op, Some(DragOp::DragItems { .. })) {
-                hide_drag_ghost();
-                state_rc.borrow_mut().drag_op = None;
+            if msg == WM_CAPTURECHANGED
+                && matches!(state_rc.borrow().drag_op, Some(DragOp::DragItems { .. }))
+            {
+                let mut st = state_rc.borrow_mut();
+                st.preview = None;
+                st.drag_op = None;
+                drop(st);
+                render_state(hwnd, state_rc);
                 return LRESULT(0);
             }
             if state_rc.borrow().drag_op.is_some() {
@@ -2402,7 +2566,7 @@ unsafe fn handle_box_msg(
                             let item_path = st.layout_items[idx].item.path.clone();
                             if item_name == ".." {
                                 st.selected_paths.clear();
-                                st.selected_paths.insert(item_path);
+                                st.selected_paths.insert(item_path.clone());
                                 st.selection_anchor = Some(idx);
                             } else if shift {
                                 let anchor = st
@@ -2426,13 +2590,13 @@ unsafe fn handle_box_msg(
                                 }
                             } else if ctrl {
                                 if !st.selected_paths.remove(&item_path) {
-                                    st.selected_paths.insert(item_path);
+                                    st.selected_paths.insert(item_path.clone());
                                 }
                                 st.selection_anchor = Some(idx);
                             } else {
                                 if !st.selected_paths.contains(&item_path) {
                                     st.selected_paths.clear();
-                                    st.selected_paths.insert(item_path);
+                                    st.selected_paths.insert(item_path.clone());
                                 }
                                 st.selection_anchor = Some(idx);
                             }
@@ -2455,8 +2619,8 @@ unsafe fn handle_box_msg(
                                 {
                                     st.drag_op = Some(DragOp::DragItems {
                                         start_cursor: cur,
-                                        cur_cursor: cur,
                                         item_names: drag_names,
+                                        clicked_path: item_path,
                                         is_organizer,
                                         moved: false,
                                     });
@@ -2604,7 +2768,17 @@ unsafe fn handle_box_msg(
         }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
-            let (ctrl, _) = modifier_keys();
+            let (ctrl, shift) = modifier_keys();
+            if vk==0x1b && state_rc.borrow().drag_op.is_some(){
+                let mut st=state_rc.borrow_mut();
+                st.preview=None;
+                st.drag_op=None;
+                drop(st);
+                unsafe {let _=ReleaseCapture();}
+                render_state(hwnd,state_rc);
+                return LRESULT(0);
+            }
+            if lparam.0 & (1<<30)!=0 {return LRESULT(0);}
             let mut need_render = false;
             let mut dispatch_act = None;
             {
@@ -2616,17 +2790,24 @@ unsafe fn handle_box_msg(
                     st.selected_paths.clear();
                     st.selection_anchor = None;
                     need_render = true;
-                } else if vk == 0x2E && !st.selected_paths.is_empty() {
-                    let paths: Vec<PathBuf> = selected_items_in_order(&st)
-                        .into_iter()
-                        .map(|it| it.path)
-                        .collect();
-                    if !paths.is_empty() {
-                        dispatch_act = Some(AppAction::ItemCommand {
-                            cmd: ItemMenuCmd::DeleteToRecycleBin,
-                            box_id: Some(st.box_id.clone()),
-                            paths,
-                        });
+                } else if vk==0x74 {
+                    dispatch_act=Some(AppAction::RefreshAll);
+                } else if ctrl && vk==0x56 && matches!(st.data.active_tab_ref().map(|t|&t.source),Some(BoxSource::TextBox{..})){
+                    dispatch_act=Some(AppAction::TextNotePaste{box_id:st.box_id.clone(),merge_single:shift});
+                } else {
+                    let paths:Vec<_>=selected_items_in_order(&st).into_iter().map(|it|it.path).collect();
+                    let cmd=match (ctrl,vk) {
+                        (true,0x43) if shift=>Some(ItemMenuCmd::CopyPath),
+                        (true,0x43)=>Some(ItemMenuCmd::Copy),
+                        (true,0x58)=>Some(ItemMenuCmd::Cut),
+                        (true,0x56)=>Some(ItemMenuCmd::Paste),
+                        (false,0x71) if paths.len()==1=>Some(ItemMenuCmd::Rename),
+                        (false,0x2e)=>Some(ItemMenuCmd::DeleteToRecycleBin),
+                        (false,0x0d)=>Some(ItemMenuCmd::Open),
+                        _=>None
+                    };
+                    if let Some(cmd)=cmd.filter(|cmd| *cmd==ItemMenuCmd::Paste || !paths.is_empty()){
+                        dispatch_act=Some(AppAction::ItemCommand{cmd,box_id:Some(st.box_id.clone()),paths});
                     }
                 }
             }
@@ -2728,6 +2909,13 @@ fn show_box_context_menu(
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
+            if selected_items.iter().all(|it|!it.is_virtual){
+                let _=AppendMenuW(menu,MF_STRING,9,w!("剪切\tCtrl+X"));
+                let _=AppendMenuW(menu,MF_STRING,10,w!("复制\tCtrl+C"));
+            }
+            if crate::desktop::clipboard::available() && !matches!(data.active_tab_ref().map(|t|&t.source),Some(BoxSource::Recent)){
+                let _=AppendMenuW(menu,MF_STRING,11,w!("粘贴\tCtrl+V"));
+            }
             // Move selected item(s) to another organizer box submenu
             let mut move_targets: Vec<(usize, String)> = Vec::new();
             if !others.is_empty() {
@@ -2767,7 +2955,7 @@ fn show_box_context_menu(
             }
 
             if !multi && !selected_items[0].is_virtual {
-                let _ = AppendMenuW(menu, MF_STRING, 4, w!("重命名"));
+                let _ = AppendMenuW(menu, MF_STRING, 4, w!("重命名\tF2"));
             }
             let copy_lbl = if multi {
                 HSTRING::from(format!("复制完整路径 ({count})"))
@@ -2819,6 +3007,9 @@ fn show_box_context_menu(
                 6 => Some(ItemMenuCmd::DeleteToRecycleBin),
                 7 => Some(ItemMenuCmd::Properties),
                 8 => Some(ItemMenuCmd::MoveOutToDesktop),
+                9 => Some(ItemMenuCmd::Cut),
+                10 => Some(ItemMenuCmd::Copy),
+                11 => Some(ItemMenuCmd::Paste),
                 _ => None,
             };
             if let Some(c) = mapped {
@@ -2840,6 +3031,9 @@ fn show_box_context_menu(
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING, 10, w!("整理桌面"));
         let _ = AppendMenuW(menu, MF_STRING, 11, w!("刷新当前盒子"));
+        if crate::desktop::clipboard::available() && matches!(data.active_tab_ref().map(|t|&t.source),Some(BoxSource::Organizer{..}|BoxSource::MapFolder{..})) {
+            let _=AppendMenuW(menu,MF_STRING,18,w!("粘贴\tCtrl+V"));
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, 12, w!("创建盒子"));
         let _ = AppendMenuW(menu, MF_STRING, 13, w!("创建映射盒子..."));
@@ -3010,6 +3204,7 @@ fn show_box_context_menu(
             13 => disp.dispatch(AppAction::CreateMapBox),
             14 => disp.dispatch(AppAction::NewFolderInBox { box_id: data.id }),
             17 => disp.dispatch(AppAction::CreateTextBox),
+            18 => disp.dispatch(AppAction::ItemCommand{cmd:ItemMenuCmd::Paste,box_id:Some(data.id),paths:Vec::new()}),
             50 => disp.dispatch(AppAction::MapFolderBack { box_id: data.id }),
             51 => disp.dispatch(AppAction::MapFolderForward { box_id: data.id }),
             52 => disp.dispatch(AppAction::MapFolderReload { box_id: data.id }),

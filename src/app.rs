@@ -34,8 +34,8 @@ use crate::desktop::shell::{
     rename_item, save_file_dialog, set_clipboard_text, user_desktop_dir, IconBitmap, IconCache,
 };
 use crate::desktop::watcher::{
-    import_legacy_coodesker_rules, set_auto_start, FolderWatcherPool, WM_APP_DOUBLE_ALT,
-    WM_APP_DOUBLE_CLICK_DESKTOP, WM_APP_FOREGROUND_CHANGED, WM_APP_FS_CHANGED,
+    import_legacy_coodesker_rules, set_auto_start, FolderWatcherPool, WM_APP_DESKTOP_MOUSE,
+    WM_APP_DOUBLE_ALT, WM_APP_DOUBLE_CLICK_DESKTOP, WM_APP_FOREGROUND_CHANGED, WM_APP_FS_CHANGED,
 };
 use crate::desktop::{
     cabinet::{protects_launcher, CabinetLayout},
@@ -45,14 +45,14 @@ use crate::desktop::{
 use crate::logging;
 use crate::rules::{classify_item_with_options, sort_items_with_counts, DesktopItem};
 use crate::ui::actions::{ActionDispatcher, AppAction, ItemMenuCmd, WM_APP_ACTION};
-use crate::ui::box_window::BoxWindow;
+use crate::ui::box_window::{BoxWindow, MarqueeOverlayWindow};
 use crate::ui::gdi::GdiPlusGuard;
 use crate::ui::prompt::prompt_text;
 use crate::ui::quick_box::QuickBoxWindow;
 use crate::ui::settings_window::SettingsWindow;
 use crate::ui::tray::{
-    GlobalShortcutsAndHooks, TrayIcon, HOTKEY_ID_ORGANIZE, HOTKEY_ID_PEEK, HOTKEY_ID_QUICK,
-    WM_APP_TRAY,
+    GlobalShortcutsAndHooks, TrayIcon, DESKTOP_MARQUEE_ACTIVE, HOTKEY_ID_ORGANIZE, HOTKEY_ID_PEEK,
+    HOTKEY_ID_QUICK, WM_APP_TRAY,
 };
 
 const TIMER_DEBOUNCE_FS: usize = 1;
@@ -214,6 +214,7 @@ pub fn run_app_ex(skip_startup_organize: bool) {
         netscreen_hidden: false,
         restore_native_icons_on_unhide: false,
         display_change_pending: false,
+        desktop_marquee: None,
     };
 
     state.cfg.general.hide_desktop_icons = false;
@@ -270,6 +271,7 @@ pub fn run_app_ex(skip_startup_organize: bool) {
                 0,
             );
             let boxed = Box::from_raw(ptr);
+            DESKTOP_MARQUEE_ACTIVE.store(false, Ordering::Release);
             let _ = boxed.cfg.save();
         }
         let _ = DestroyWindow(controller_hwnd);
@@ -278,6 +280,17 @@ pub fn run_app_ex(skip_startup_organize: bool) {
 }
 
 type MapNavStacks = (Vec<Option<PathBuf>>, Vec<Option<PathBuf>>);
+
+struct DesktopMarquee {
+    start: POINT,
+    cur: POINT,
+    ctrl: bool,
+    shift: bool,
+    moved: bool,
+    last_render_ms: u64,
+    base_selected: HashMap<String, HashSet<PathBuf>>,
+    overlay: Option<MarqueeOverlayWindow>,
+}
 
 struct AppRuntime {
     hwnd: HWND,
@@ -307,6 +320,7 @@ struct AppRuntime {
     netscreen_hidden: bool,
     restore_native_icons_on_unhide: bool,
     display_change_pending: bool,
+    desktop_marquee: Option<DesktopMarquee>,
 }
 
 impl AppRuntime {
@@ -1380,13 +1394,49 @@ impl AppRuntime {
         }
     }
 
+    fn paste_files(&mut self,box_id:&str){
+        use crate::desktop::clipboard::{self,FilePaste};
+        let loose=logical::is_loose_layer(box_id);
+        let source=self.cfg.boxes.iter().find(|b| b.id==box_id).and_then(|b|b.active_tab_ref()).map(|tab|&tab.source);
+        let organizer=matches!(source,Some(BoxSource::Organizer{..}));
+        if !loose && !organizer && !matches!(source,Some(BoxSource::MapFolder{..})){return;}
+        let Some(dir)=(if loose {user_desktop_dir()}else{self.resolve_box_dir(box_id)}) else{return;};
+        if !clipboard::available(){return;}
+        let Ok(paste)=FilePaste::read(self.hwnd) else{
+            self.tray.show_balloon_tip("粘贴失败","无法读取剪贴板，请重试。");
+            return;
+        };
+        let mut done=Vec::new();
+        for src in &paste.paths{
+            let desktop_move=paste.cut && (organizer||loose) && logical::is_desktop(&self.cabinet_layout,src);
+            let dest=if desktop_move && src.exists(){Some(src.clone())}else{clipboard::transfer(self.hwnd,src,&dir,paste.cut)};
+            if let Some(dest)=dest{
+                if paste.cut && &dest!=src {
+                    self.remove_item_from_all_organizer_boxes(&src.to_string_lossy());
+                    self.cfg.remove_desktop_pinned(&src.to_string_lossy());
+                    self.cfg.desktop_icon_positions.remove(&logical::key(src));
+                }
+                done.push(dest.to_string_lossy().into_owned());
+            }
+        }
+        if done.len()!=paste.paths.len(){
+            self.tray.show_balloon_tip("部分项目未粘贴",&format!("已完成 {} / {} 项，请检查路径和权限。",done.len(),paste.paths.len()));
+        }else if !done.is_empty(){paste.complete(self.hwnd);}
+        if done.is_empty(){return;}
+        if organizer {logical::assign(&mut self.cfg,&self.cabinet_layout,box_id,&done);}
+        if loose {logical::ungroup_to_desktop(&mut self.cfg,&self.cabinet_layout,&done);}
+        self.sync_watchers();
+        let _=self.cfg.save();
+        self.reload_all_views_cached();
+    }
+
     fn handle_item_command(
         &mut self,
         cmd: ItemMenuCmd,
-        _box_id: Option<String>,
+        box_id: Option<String>,
         paths: Vec<PathBuf>,
     ) {
-        if paths.is_empty()
+        if cmd!=ItemMenuCmd::Paste && (paths.is_empty()
             || (paths.iter().any(|p| p.to_string_lossy().starts_with("::{"))
                 && !matches!(
                     cmd,
@@ -1394,11 +1444,19 @@ impl AppRuntime {
                         | ItemMenuCmd::CopyPath
                         | ItemMenuCmd::MoveOutToDesktop
                         | ItemMenuCmd::Properties
-                ))
+                )))
         {
             return;
         }
         match cmd {
+            ItemMenuCmd::Paste=>{
+                if let Some(id)=box_id{self.paste_files(&id);}
+            }
+            ItemMenuCmd::Copy|ItemMenuCmd::Cut=>{
+                if let Err(error)=crate::desktop::clipboard::copy(self.hwnd,&paths,cmd==ItemMenuCmd::Cut){
+                    self.tray.show_balloon_tip("剪贴板不可用",&error.to_string());
+                }
+            }
             ItemMenuCmd::Open => {
                 for path in &paths {
                     self.cfg.record_item_open(path);
@@ -1445,9 +1503,13 @@ impl AppRuntime {
                     .and_then(|s| s.to_str())
                     .unwrap_or_default()
                     .to_string();
-                if let Some(new_name) = prompt_text(self.hwnd, "重命名", "请输入新名称:", &old_name)
+                if let Some(new_name) = crate::ui::prompt::prompt_rename(self.hwnd,&old_name,path.is_dir())
                 {
-                    if let Ok(new_path) = rename_item(path, &new_name) {
+                    match rename_item(path, &new_name) {
+                        Ok(new_path)=>{
+                        if let Some(pos)=self.cfg.desktop_icon_positions.remove(&logical::key(path)){
+                            self.cfg.desktop_icon_positions.insert(logical::key(&new_path),pos);
+                        }
                         logical::rewrite(&mut self.cfg, |s| {
                             if s.eq_ignore_ascii_case(&path.to_string_lossy()) {
                                 vec![new_path.to_string_lossy().into_owned()]
@@ -1461,6 +1523,8 @@ impl AppRuntime {
                             return;
                         }
                         self.reload_all_views_cached();
+                        }
+                        Err(error)=>self.tray.show_balloon_tip("重命名失败",&error.to_string()),
                     }
                 }
             }
@@ -1881,6 +1945,8 @@ impl AppRuntime {
         self.peek_topmost = false;
         self.netscreen_hidden = decision.next_netscreen_hidden;
         if decision.next_netscreen_hidden {
+            DESKTOP_MARQUEE_ACTIVE.store(false, Ordering::Release);
+            self.desktop_marquee = None;
             for win in self.box_windows.values() {
                 win.set_visible(false);
             }
@@ -1893,6 +1959,155 @@ impl AppRuntime {
                     win.set_visible(true);
                 }
                 self.sync_boxes_z_order();
+            }
+        }
+    }
+
+    fn on_desktop_mouse(&mut self, kind: usize, packed_xy: isize) {
+        let pt = POINT {
+            x: (packed_xy & 0xFFFF) as i16 as i32,
+            y: ((packed_xy >> 16) & 0xFFFF) as i16 as i32,
+        };
+        match kind {
+            0 => {
+                // Mouse down: clear previous marquee and start a new one only on blank desktop.
+                DESKTOP_MARQUEE_ACTIVE.store(false, Ordering::Release);
+                self.desktop_marquee = None;
+                if !self.layer_ready || self.netscreen_hidden {
+                    return;
+                }
+                let mut inside_visible_box = false;
+                for win in self.box_windows.values() {
+                    if win.hit_test_screen_point(pt) {
+                        inside_visible_box = true;
+                        break;
+                    }
+                }
+                if !inside_visible_box {
+                    if let Some(ref qb) = self.quick_box {
+                        if qb.is_visible() {
+                            let mut rc = RECT::default();
+                            if unsafe { GetWindowRect(qb.hwnd(), &mut rc).is_ok() }
+                                && pt.x >= rc.left
+                                && pt.x < rc.right
+                                && pt.y >= rc.top
+                                && pt.y < rc.bottom
+                            {
+                                inside_visible_box = true;
+                            }
+                        }
+                    }
+                }
+                if inside_visible_box {
+                    return;
+                }
+                if hit_test_desktop_point(pt) != DesktopPointHit::DesktopBlank {
+                    return;
+                }
+                let (ctrl, shift) = unsafe {
+                    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+                    (
+                        ((GetAsyncKeyState(0x11) as u16) & 0x8000) != 0,
+                        ((GetAsyncKeyState(0x10) as u16) & 0x8000) != 0,
+                    )
+                };
+                if !ctrl && !shift {
+                    for (id, win) in &self.box_windows {
+                        if logical::is_loose_layer(id) {
+                            win.clear_selection();
+                        }
+                    }
+                }
+                let mut base_selected = HashMap::new();
+                for (id, win) in &self.box_windows {
+                    if logical::is_loose_layer(id) {
+                        base_selected.insert(id.clone(), win.selected_paths_snapshot());
+                    }
+                }
+                if base_selected.is_empty() {
+                    return;
+                }
+                self.desktop_marquee = Some(DesktopMarquee {
+                    start: pt,
+                    cur: pt,
+                    ctrl,
+                    shift,
+                    moved: false,
+                    last_render_ms: 0,
+                    base_selected,
+                    overlay: None,
+                });
+                DESKTOP_MARQUEE_ACTIVE.store(true, Ordering::Release);
+            }
+            1 => {
+                let Some(ref mut mq) = self.desktop_marquee else {
+                    DESKTOP_MARQUEE_ACTIVE.store(false, Ordering::Release);
+                    return;
+                };
+                mq.cur = pt;
+                if !mq.moved
+                    && ((pt.x - mq.start.x).abs() > 4 || (pt.y - mq.start.y).abs() > 4)
+                {
+                    mq.moved = true;
+                }
+                if !mq.moved {
+                    return;
+                }
+                let now_ms =
+                    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+                if now_ms.saturating_sub(mq.last_render_ms) < 10 {
+                    return;
+                }
+                mq.last_render_ms = now_ms;
+                let sel_rc = RECT {
+                    left: mq.start.x.min(mq.cur.x),
+                    top: mq.start.y.min(mq.cur.y),
+                    right: mq.start.x.max(mq.cur.x),
+                    bottom: mq.start.y.max(mq.cur.y),
+                };
+                if mq.overlay.is_none() {
+                    mq.overlay = MarqueeOverlayWindow::new();
+                }
+                if let Some(ref mut ov) = mq.overlay {
+                    ov.update_rect(sel_rc);
+                }
+                let empty = HashSet::new();
+                for (id, win) in &self.box_windows {
+                    if logical::is_loose_layer(id) {
+                        let base = mq.base_selected.get(id).unwrap_or(&empty);
+                        let _ = win.apply_screen_marquee(sel_rc, mq.ctrl, mq.shift, base);
+                    }
+                }
+            }
+            _ => {
+                DESKTOP_MARQUEE_ACTIVE.store(false, Ordering::Release);
+                if let Some(mq) = self.desktop_marquee.take() {
+                    if mq.moved {
+                        let sel_rc = RECT {
+                            left: mq.start.x.min(mq.cur.x),
+                            top: mq.start.y.min(mq.cur.y),
+                            right: mq.start.x.max(mq.cur.x),
+                            bottom: mq.start.y.max(mq.cur.y),
+                        };
+                        let empty = HashSet::new();
+                        let mut first_selected_id: Option<String> = None;
+                        for (id, win) in &self.box_windows {
+                            if logical::is_loose_layer(id) {
+                                let base = mq.base_selected.get(id).unwrap_or(&empty);
+                                let count =
+                                    win.apply_screen_marquee(sel_rc, mq.ctrl, mq.shift, base);
+                                if count > 0 && first_selected_id.is_none() {
+                                    first_selected_id = Some(id.clone());
+                                }
+                            }
+                        }
+                        if let Some(id) = first_selected_id {
+                            if let Some(win) = self.box_windows.get(&id) {
+                                win.focus_for_keyboard();
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -2314,6 +2529,10 @@ unsafe extern "system" fn controller_wndproc(
             }
             WM_APP_DOUBLE_CLICK_DESKTOP => {
                 app.on_double_click_desktop(wparam.0);
+                return LRESULT(0);
+            }
+            WM_APP_DESKTOP_MOUSE => {
+                app.on_desktop_mouse(wparam.0, lparam.0);
                 return LRESULT(0);
             }
             WM_APP_FOREGROUND_CHANGED => {

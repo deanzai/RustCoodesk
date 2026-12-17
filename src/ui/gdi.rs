@@ -30,6 +30,7 @@ use windows::Win32::Graphics::GdiPlus::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
+use super::gpu::{rect, HardwareCanvas};
 use crate::desktop::shell::IconBitmap;
 
 /// Process-lifetime GDI+ token guard.
@@ -94,6 +95,8 @@ pub enum AlignV {
 
 /// Offscreen 32bpp premultiplied ARGB surface backed by a GDI DIBSection and GDI+ `GpGraphics`.
 pub struct LayeredCanvas {
+    hardware: Option<HardwareCanvas>,
+    gpu_failed: bool,
     text_renderer: Option<super::directwrite::TextRenderer>,
     pub width: i32,
     pub height: i32,
@@ -163,12 +166,55 @@ impl LayeredCanvas {
                 graphics,
                 bits: bits.cast(),
                 clip_rect: None,
+                hardware: None,
+                gpu_failed: false,
                 text_renderer: super::directwrite::TextRenderer::new().ok(),
                 font_cache: HashMap::new(),
                 fmt_cache: HashMap::new(),
                 brush_cache: HashMap::new(),
             })
         }
+    }
+
+    pub fn begin_frame(&mut self, accelerate: bool) {
+        if !accelerate {
+            self.hardware = None;
+            self.gpu_failed = false;
+        } else if self.hardware.is_none() && !self.gpu_failed && self.text_renderer.is_some() {
+            match HardwareCanvas::new(self.hdc, self.width, self.height) {
+                Ok(target) => self.hardware = Some(target),
+                Err(err) => {
+                    self.gpu_failed = true;
+                    crate::log_warn!(
+                        "Direct2D hardware initialization failed, using software: {err}"
+                    );
+                }
+            }
+        }
+        if let Some(target) = &mut self.hardware {
+            self.clip_rect = None;
+            target.begin();
+        } else {
+            self.clear();
+        }
+    }
+
+    /// A failed GPU frame is redrawn in software before the window is presented.
+    pub fn finish_frame(&mut self) -> bool {
+        if let Some(target) = &mut self.hardware {
+            if let Err(err) = target.finish() {
+                self.hardware = None;
+                self.gpu_failed = true;
+                crate::log_warn!("Direct2D frame failed, switching to software: {err}");
+                self.clear();
+                return false;
+            }
+            static READY: std::sync::Once = std::sync::Once::new();
+            READY.call_once(|| {
+                crate::log_info!("Desktop frame rendered by Direct2D hardware + DirectWrite")
+            });
+        }
+        true
     }
 
     /// Clears the pixel buffer to full transparency for zero-allocation frame reuse.
@@ -195,6 +241,10 @@ impl LayeredCanvas {
         let ir = (x + w).ceil() as i32;
         let ib = (y + h).ceil() as i32;
         self.clip_rect = Some((ix, iy, ir, ib));
+        if let Some(target) = &mut self.hardware {
+            target.clip(Some(rect(x, y, w, h)));
+            return;
+        }
         // SAFETY: `self.graphics` is valid for the lifetime of `self`.
         unsafe {
             let _ = GdipSetClipRect(self.graphics, x, y, w, h, CombineModeReplace);
@@ -203,6 +253,10 @@ impl LayeredCanvas {
 
     pub fn reset_clip(&mut self) {
         self.clip_rect = None;
+        if let Some(target) = &mut self.hardware {
+            target.clip(None);
+            return;
+        }
         // SAFETY: `self.graphics` is valid for the lifetime of `self`.
         unsafe {
             let _ = GdipResetClip(self.graphics);
@@ -269,6 +323,10 @@ impl LayeredCanvas {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
+        if let Some(target) = &self.hardware {
+            target.rectangle(rect(x, y, w, h), 0., None, argb);
+            return;
+        }
         // SAFETY: `self.graphics` and cached brush are valid for the lifetime of `self`.
         unsafe {
             let brush = self.get_or_create_brush(argb);
@@ -279,6 +337,10 @@ impl LayeredCanvas {
     }
 
     pub fn fill_round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, argb: u32) {
+        if let Some(target) = &self.hardware {
+            target.rectangle(rect(x, y, w, h), radius, None, argb);
+            return;
+        }
         if radius <= 0.5 {
             self.fill_rect(x, y, w, h, argb);
             return;
@@ -303,6 +365,10 @@ impl LayeredCanvas {
         stroke_width: f32,
         argb: u32,
     ) {
+        if let Some(target) = &self.hardware {
+            target.rectangle(rect(x, y, w, h), radius, Some(stroke_width), argb);
+            return;
+        }
         unsafe {
             gdiplus_stroke_round_rect(self.graphics, x, y, w, h, radius, stroke_width, argb);
         }
@@ -325,6 +391,22 @@ impl LayeredCanvas {
         single_line_ellipsis: bool,
     ) {
         if text.is_empty() || w <= 1.0 || h <= 1.0 {
+            return;
+        }
+        if let (Some(target), Some(renderer)) = (&mut self.hardware, &self.text_renderer) {
+            let label = super::directwrite::Label::new(
+                text,
+                font_name,
+                font_size,
+                w,
+                h,
+                argb,
+                align_h,
+                align_v,
+                shadow,
+                single_line_ellipsis,
+            );
+            target.text(renderer, label, x, y, argb, shadow);
             return;
         }
         if let Some(bmp) = self.text_renderer.as_ref().and_then(|dw| {
@@ -504,6 +586,20 @@ impl LayeredCanvas {
         }
     }
 
+    pub fn draw_cached_icon(
+        &mut self,
+        icon: &std::sync::Arc<IconBitmap>,
+        x: i32,
+        y: i32,
+        size: i32,
+    ) {
+        if let Some(target) = &mut self.hardware {
+            target.icon(icon, rect(x as f32, y as f32, size as f32, size as f32));
+        } else {
+            self.draw_icon_bitmap(icon, x, y, size, size);
+        }
+    }
+
     /// Draws an `IconBitmap` (premultiplied BGRA) onto the canvas.
     /// Uses direct premultiplied alpha-over blit when unscaled for high-FPS drag resizing.
     pub fn draw_icon_bitmap(&mut self, icon: &IconBitmap, dx: i32, dy: i32, dw: i32, dh: i32) {
@@ -595,6 +691,14 @@ impl LayeredCanvas {
         if !path.is_file() || dw <= 0 || dh <= 0 || alpha == 0 {
             return;
         }
+        if let Some(target) = &mut self.hardware {
+            target.background(
+                path,
+                rect(dx as f32, dy as f32, dw as f32, dh as f32),
+                alpha,
+            );
+            return;
+        }
         let wpath = HSTRING::from(path.as_os_str());
         // SAFETY: Loads temporary GpBitmap from disk and disposes it immediately.
         unsafe {
@@ -636,6 +740,10 @@ impl LayeredCanvas {
     }
 
     pub fn draw_line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, argb: u32) {
+        if let Some(target) = &self.hardware {
+            target.line(x1, y1, x2, y2, width, argb);
+            return;
+        }
         if self.graphics.is_null() {
             return;
         }
@@ -685,8 +793,52 @@ impl LayeredCanvas {
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
-            ).is_ok()
+            )
+            .is_ok()
         }
+    }
+}
+
+#[test]
+#[ignore = "requires a hardware Direct2D device"]
+fn hardware_canvas_preserves_alpha_clip_and_fallback() {
+    let _com = super::directwrite::TestApartment::init();
+    let _guard = GdiPlusGuard::init().unwrap();
+    let mut c = LayeredCanvas::new(240, 96).unwrap();
+    let icon = std::sync::Arc::new(IconBitmap {
+        width: 16,
+        height: 16,
+        bgra_premul: [10, 20, 30, 255].repeat(256),
+    });
+    for hardware in [true, true, false, true] {
+        c.begin_frame(hardware);
+        assert_eq!(c.hardware.is_some(), hardware);
+        c.set_clip_rect(0., 0., 100., 20.);
+        c.fill_rect(0., 0., 240., 96., 0x80ff0000);
+        c.reset_clip();
+        c.draw_cached_icon(&icon, 4, 24, 16);
+        c.draw_text(
+            "测试 GPU",
+            12.,
+            48.,
+            120.,
+            30.,
+            "Microsoft YaHei UI",
+            14.,
+            0xffffffff,
+            AlignH::Near,
+            AlignV::Center,
+            false,
+            true,
+        );
+        assert!(c.finish_frame());
+        let pixels = unsafe { std::slice::from_raw_parts(c.bits, 240 * 96 * 4) }
+            .as_chunks::<4>()
+            .0;
+        assert_eq!(pixels[241], [0, 0, 128, 128]);
+        assert_eq!(pixels[120], [0, 0, 0, 0]);
+        assert_eq!(pixels[240 * 30 + 10], [10, 20, 30, 255]);
+        assert!(pixels[240 * 48..].iter().any(|p| p[3] > 80));
     }
 }
 
@@ -789,6 +941,7 @@ fn chinese_icon_label_wraps_inside_its_cell() {
 
 impl Drop for LayeredCanvas {
     fn drop(&mut self) {
+        self.hardware = None;
         // SAFETY: Releases cached GDI+ resources and graphics first, then DIB and DC.
         unsafe {
             for brush in self.brush_cache.values() {
@@ -1148,30 +1301,41 @@ pub(crate) unsafe fn gdiplus_stroke_round_rect(
 }
 
 /// Computes an expanded overlay rectangle for a single-selected icon when its full name
-/// needs more vertical room than its grid cell, shifting up if needed to avoid clipping at `content_bottom`.
+/// needs more vertical room than its grid cell. Matches native Windows Explorer behavior:
+/// the icon stays anchored at `orig.top` and only expands downward toward `content_bottom`.
 pub fn fit_expanded_item_rect(
     orig: windows::Win32::Foundation::RECT,
     needed_total_h: i32,
-    content_top: i32,
+    _content_top: i32,
     content_bottom: i32,
 ) -> windows::Win32::Foundation::RECT {
     let orig_h = (orig.bottom - orig.top).max(1);
-    let target_h = needed_total_h
-        .max(orig_h)
-        .min((content_bottom - content_top).max(orig_h));
-    let mut top = orig.top;
-    let mut bottom = top + target_h;
-    if bottom > content_bottom {
-        let shift = (bottom - content_bottom).min((top - content_top).max(0));
-        top -= shift;
-        bottom = (top + target_h).min(content_bottom);
-    }
+    let target_h = needed_total_h.max(orig_h);
+    let top = orig.top;
+    let bottom = (top + target_h).min(content_bottom).max(orig.bottom);
     windows::Win32::Foundation::RECT {
         left: orig.left,
         top,
         right: orig.right,
         bottom,
     }
+}
+
+#[test]
+fn expanded_item_rect_grows_downward_without_lifting_top() {
+    let orig = RECT {
+        left: 100,
+        top: 220,
+        right: 188,
+        bottom: 320,
+    };
+    let expanded = fit_expanded_item_rect(orig, 210, 0, 600);
+    assert_eq!(expanded.top, orig.top);
+    assert_eq!(expanded.bottom, 430);
+
+    let clamped = fit_expanded_item_rect(orig, 210, 0, 380);
+    assert_eq!(clamped.top, orig.top);
+    assert_eq!(clamped.bottom, 380);
 }
 
 /// Applies or disables Windows 10/11 blur/acrylic backdrop via `SetWindowCompositionAttribute`.

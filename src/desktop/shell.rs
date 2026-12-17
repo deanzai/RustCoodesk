@@ -534,7 +534,12 @@ pub fn rename_item(old_path: &Path, new_name: &str) -> std::io::Result<PathBuf> 
         .parent()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "无父目录"))?;
     let dest = parent.join(trimmed);
-    fs::rename(old_path, &dest)?;
+    if dest!=old_path {
+        // MoveFileW fails if another item already exists at the requested name.
+        unsafe{ windows::Win32::Storage::FileSystem::MoveFileW(
+            &HSTRING::from(old_path.as_os_str()),&HSTRING::from(dest.as_os_str())
+        )}.map_err(|error|std::io::Error::from_raw_os_error(error.code().0 & 0xffff))?;
+    }
     Ok(dest)
 }
 

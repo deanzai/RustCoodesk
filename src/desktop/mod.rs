@@ -1,4 +1,5 @@
 pub mod cabinet;
+pub mod clipboard;
 pub mod host;
 pub mod logical;
 pub mod shell;

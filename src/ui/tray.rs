@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
@@ -21,10 +21,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TrackPopupMenu, UnhookWindowsHookEx, HHOOK, HICON, ICONINFO, KBDLLHOOKSTRUCT, MF_CHECKED,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSLLHOOKSTRUCT, SM_CXDOUBLECLK, SM_CYDOUBLECLK,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
-use crate::desktop::watcher::{WM_APP_DOUBLE_ALT, WM_APP_DOUBLE_CLICK_DESKTOP};
+use crate::desktop::watcher::{
+    WM_APP_DESKTOP_MOUSE, WM_APP_DOUBLE_ALT, WM_APP_DOUBLE_CLICK_DESKTOP,
+};
 use crate::ui::actions::{ActionDispatcher, AppAction};
 
 pub const WM_APP_TRAY: u32 = WM_APP + 150;
@@ -39,6 +42,7 @@ static ALT_TAP_COUNT: AtomicUsize = AtomicUsize::new(0);
 static LAST_CLICK_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_CLICK_X: AtomicUsize = AtomicUsize::new(0);
 static LAST_CLICK_Y: AtomicUsize = AtomicUsize::new(0);
+pub static DESKTOP_MARQUEE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -390,8 +394,68 @@ unsafe extern "system" fn ll_mouse_proc(
         let msg = wparam.0 as u32;
         if msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
             LAST_CLICK_MS.store(0, Ordering::Relaxed);
+            if DESKTOP_MARQUEE_ACTIVE.load(Ordering::Relaxed) {
+                let raw = HOOK_TARGET_HWND.load(Ordering::Relaxed);
+                if raw != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(raw as *mut _),
+                            WM_APP_DESKTOP_MOUSE,
+                            WPARAM(2),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+        } else if msg == WM_MOUSEMOVE && lparam.0 != 0 {
+            if DESKTOP_MARQUEE_ACTIVE.load(Ordering::Relaxed) {
+                unsafe {
+                    let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                    let raw = HOOK_TARGET_HWND.load(Ordering::Relaxed);
+                    if raw != 0 {
+                        let packed = ((ms.pt.y as i16 as u16 as isize) << 16)
+                            | (ms.pt.x as i16 as u16 as isize);
+                        let _ = PostMessageW(
+                            HWND(raw as *mut _),
+                            WM_APP_DESKTOP_MOUSE,
+                            WPARAM(1),
+                            LPARAM(packed),
+                        );
+                    }
+                }
+            }
+        } else if msg == WM_LBUTTONUP && lparam.0 != 0 {
+            if DESKTOP_MARQUEE_ACTIVE.load(Ordering::Relaxed) {
+                unsafe {
+                    let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                    let raw = HOOK_TARGET_HWND.load(Ordering::Relaxed);
+                    if raw != 0 {
+                        let packed = ((ms.pt.y as i16 as u16 as isize) << 16)
+                            | (ms.pt.x as i16 as u16 as isize);
+                        let _ = PostMessageW(
+                            HWND(raw as *mut _),
+                            WM_APP_DESKTOP_MOUSE,
+                            WPARAM(2),
+                            LPARAM(packed),
+                        );
+                    }
+                }
+            }
         } else if msg == WM_LBUTTONDOWN && lparam.0 != 0 {
             unsafe {
+                let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                let raw = HOOK_TARGET_HWND.load(Ordering::Relaxed);
+                if raw != 0 {
+                    let packed = ((ms.pt.y as i16 as u16 as isize) << 16)
+                        | (ms.pt.x as i16 as u16 as isize);
+                    let _ = PostMessageW(
+                        HWND(raw as *mut _),
+                        WM_APP_DESKTOP_MOUSE,
+                        WPARAM(0),
+                        LPARAM(packed),
+                    );
+                }
+
                 let any_modifier = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
                     || (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0
                     || (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
@@ -400,7 +464,6 @@ unsafe extern "system" fn ll_mouse_proc(
                     return CallNextHookEx(None, code, wparam, lparam);
                 }
 
-                let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
                 let now = GetTickCount64();
                 let prev = LAST_CLICK_MS.swap(now, Ordering::Relaxed);
                 let px =

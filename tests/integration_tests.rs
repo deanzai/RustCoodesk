@@ -230,7 +230,7 @@ fn ffi_bridge_exports_and_shared_buffer_parity() {
         10,
         180,
     );
-    assert_eq!(r.top, 50);
+    assert_eq!(r.top, 90);
     assert_eq!(r.bottom, 180);
 }
 

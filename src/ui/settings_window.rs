@@ -118,6 +118,7 @@ const ID_ED_ORG_HOTKEY: usize = 4705;
 const ID_CB_BOX_BLUR: usize = 4706;
 const ID_SL_BLUR_DEGREE: usize = 4707;
 const ID_CB_SHOW_TEXT_BOX: usize = 4708;
+const ID_CB_HARDWARE_ACCELERATION: usize = 4709;
 
 const LBN_SELCHANGE: u32 = 1;
 const BST_CHECKED_VAL: usize = 1;
@@ -1433,9 +1434,21 @@ fn build_ui(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
         BS_AUTOCHECKBOX as u32,
         px,
         128,
-        380,
+        248,
         24,
         ID_CB_DISPLAY_CHG,
+        font,
+    ));
+    tabs[6].push(make_ctrl(
+        hwnd,
+        w!("BUTTON"),
+        "桌面硬件加速 (Direct2D)",
+        BS_AUTOCHECKBOX as u32,
+        px + 250,
+        128,
+        255,
+        24,
+        ID_CB_HARDWARE_ACCELERATION,
         font,
     ));
     tabs[6].push(make_ctrl(
@@ -1672,6 +1685,11 @@ fn sync_controls_from_cfg(hwnd: HWND, state_rc: &Rc<RefCell<SettingsState>>) {
     set_text(hwnd, ID_ED_PEEK_HOTKEY, &cfg.advanced.peek_hotkey);
     set_text(hwnd, ID_ED_ORG_HOTKEY, &cfg.advanced.organize_hotkey);
     set_check(hwnd, ID_CB_BOX_BLUR, cfg.advanced.box_blur);
+    set_check(
+        hwnd,
+        ID_CB_HARDWARE_ACCELERATION,
+        cfg.advanced.hardware_acceleration,
+    );
     unsafe {
         let sl_b = ctrl_hwnd(hwnd, ID_SL_BLUR_DEGREE);
         let _ = SendMessageW(
@@ -1787,6 +1805,7 @@ fn read_controls_into_cfg(hwnd: HWND, cfg: &mut AppConfig) {
         cfg.advanced.organize_hotkey = oh;
     }
     cfg.advanced.box_blur = get_check(hwnd, ID_CB_BOX_BLUR);
+    cfg.advanced.hardware_acceleration = get_check(hwnd, ID_CB_HARDWARE_ACCELERATION);
     let blur_pos = unsafe {
         let sl_b = ctrl_hwnd(hwnd, ID_SL_BLUR_DEGREE);
         SendMessageW(sl_b, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as i32
